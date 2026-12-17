@@ -15,6 +15,10 @@ import (
 	"code.hybscloud.com/zws/upgrade/internal/handshake"
 )
 
+// Stop admission before the runtime disconnects the first endpoint.
+// The driver still owes settlement for all previously admitted work.
+func (b *Binding) stop() { b.stopping = true }
+
 func (b *Binding) step(now time.Time, stopping bool) urex.DriverState {
 	var state urex.DriverState
 	b.lastWait = nil
@@ -180,6 +184,7 @@ func (b *Binding) finishOpening(s *resident, err error) {
 		return
 	}
 	s.published = true
+	s.live = b
 	s.response = nil
 	if fn := b.opts.OnOpen; fn != nil {
 		fn(Session{s, s.endpoint})

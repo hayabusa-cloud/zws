@@ -41,6 +41,8 @@ type Request = handshake.Request
 //
 // OnOpen runs after the local 101 write succeeds and releases its storage.
 // OnOpenError reports opening failures after urex admits the endpoint.
+// If input ends while a 101 response is pending, OnOpenError reports
+// [zws.ErrAbnormal] and the binding skips OnOpen.
 // If all session slots are occupied, the driver reports [zws.ErrClosed]
 // even if the transport has since closed. The runtime handles connections
 // refused by its admission policy before they reach this binding.
@@ -70,6 +72,7 @@ type Binding struct {
 	active, free *resident
 	rejected     []urex.Endpoint
 	mounted      bool
+	stopping     bool
 	lastWait     *resident // tail of the active prefix waiting for an output record
 }
 
@@ -109,7 +112,7 @@ func New(o Options) (*Binding, error) {
 	}
 	b := &Binding{opts: o, rejected: make([]urex.Endpoint, 0, n)}
 	var err error
-	b.driver, err = urex.NewDriver(urex.DriverOptions{Step: b.step})
+	b.driver, err = urex.NewDriver(urex.DriverOptions{Step: b.step, Stop: b.stop})
 	if err != nil {
 		return nil, err
 	}
@@ -217,12 +220,16 @@ func (b *Binding) input(e urex.Endpoint, chunk urex.StreamChunk) {
 	}
 	// A single native input block cannot be refilled while this loan is live.
 	s.loan, s.failure = chunk.Retain()
-	if iox.IsWouldBlock(s.failure) {
-		// The callback cannot replay its borrowed bytes. An exhausted
-		// custom loan budget therefore terminates this endpoint.
-		s.failure = zws.ErrBufferFull
+	if s.failure == nil {
+		s.input = s.loan.Data()
+	} else {
+		// The stream has consumed these bytes. A later turn cannot retry
+		// the loan, and another driver may run before ours.
+		if iox.IsWouldBlock(s.failure) {
+			s.failure = zws.ErrBufferFull
+		}
+		s.revoke()
 	}
-	s.input = s.loan.Data()
 	b.Wake()
 }
 
@@ -230,10 +237,30 @@ func (b *Binding) end(e urex.Endpoint, d urex.Direction) {
 	if s := b.find(e); s != nil {
 		if d == urex.Input {
 			s.inputEOF = true
+			// A retained suffix prevents another receive. At EOF no
+			// unread bytes can supply the missing peer Close.
+			switch {
+			case s.published && s.core.Phase() == zws.WsPhaseOpen:
+				// Stop commands now. Collect prior writes before InputEnd.
+				s.live = nil
+			case s.response != nil && s.rejection == nil:
+				// A pending 101 can no longer open a usable session.
+				s.revoke()
+			}
 		} else {
 			s.outputEOF = true
 		}
 		b.Wake()
+	}
+}
+
+// Revoke access now and leave callbacks and settlement to the driver.
+func (s *resident) revoke() {
+	if s.failure == nil {
+		s.failure = zws.ErrAbnormal
+	}
+	if s.published {
+		s.core.Revoke(s.failure)
 	}
 }
 
@@ -243,13 +270,9 @@ func (b *Binding) FinalizeConn(c urex.Conn) {
 	for s := b.active; s != nil; s = s.next {
 		if s.conn == c && !s.detached {
 			s.detached = true
+			s.live = nil
 			if !(s.ending && s.inputEOF && s.outputEOF) {
-				if s.failure == nil {
-					s.failure = zws.ErrAbnormal
-				}
-				if s.published {
-					s.core.Revoke(s.failure)
-				}
+				s.revoke()
 			}
 			b.Wake()
 			return

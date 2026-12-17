@@ -114,7 +114,7 @@ func guarded(t *testing.T, at urex.Frontier, check func(urex.PolicyView[struct{}
 }
 
 func TestOpeningPressure(t *testing.T) {
-	for _, action := range []string{"resume", "deny", "expire", "stop"} {
+	for _, action := range []string{"resume", "deny", "expire", "stop", "eof"} {
 		t.Run(action, func(t *testing.T) {
 			var e urex.Endpoint
 			allowed := true
@@ -135,7 +135,7 @@ func TestOpeningPressure(t *testing.T) {
 				},
 				Core: zws.Options{OnChunk: func(*zws.Conn, zws.Chunk) { messages++ }},
 			}
-			if action == "expire" {
+			if action == "expire" || action == "eof" {
 				o.OpenTimeout = 100 * time.Millisecond
 			}
 			rt, b, addr := server(t, o)
@@ -146,7 +146,11 @@ func TestOpeningPressure(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			write(t, c, request[5:]+frame(zws.OpText, "a"))
+			tail := request[5:]
+			if action != "eof" {
+				tail += frame(zws.OpText, "a")
+			}
+			write(t, c, tail)
 			pollNative(t, func() bool { return attempts == 1 }, rt)
 			for range 4 {
 				b.Wake()
@@ -155,10 +159,21 @@ func TestOpeningPressure(t *testing.T) {
 			if attempts != 1 || opens != 0 || messages != 0 || failure != nil {
 				t.Fatal(attempts, opens, messages, failure)
 			}
-			if action == "expire" {
+			switch action {
+			case "expire":
 				pollNative(t, func() bool { return failure != nil }, rt)
 				if failure != zws.ErrDeadline {
 					t.Fatal(failure)
+				}
+			case "eof":
+				// No frame suffix holds the input loan. The peer can end
+				// input while the 101 still waits for its first record.
+				if err := c.CloseWrite(); err != nil {
+					t.Fatal(err)
+				}
+				pollNative(t, func() bool { return failure != nil }, rt)
+				if failure != zws.ErrAbnormal {
+					t.Error(failure)
 				}
 			}
 			if err = block.Return(); err != nil {
@@ -526,6 +541,78 @@ func TestTimeoutAndLoanCapacity(t *testing.T) {
 	}
 }
 
+func TestEarlyEOFRevokesSession(t *testing.T) {
+	checkInputLoss(t, zws.ErrAbnormal)
+}
+
+func TestInputLoanFailureRevokesSession(t *testing.T) {
+	checkInputLoss(t, zws.ErrBufferFull)
+}
+
+func checkInputLoss(t *testing.T, want error) {
+	t.Helper()
+	p := policyFor(t, budget(1, 1))
+	var session upgrade.Session
+	var observed bool
+	var closed error
+	// This driver runs after delivery and before WebSocket cleanup.
+	other, err := urex.NewDriver(urex.DriverOptions{Step: func(_ time.Time, stop bool) urex.DriverState {
+		if stop || closed != nil {
+			return urex.DriverState{Retired: stop}
+		}
+		if session == (upgrade.Session{}) || session.Valid() {
+			return urex.DriverState{Ready: true}
+		}
+		observed = true
+		checkStaleSession(t, session)
+		return urex.DriverState{}
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, _, addr := server(t, upgrade.Options{
+		Accept: accept, Policy: p, Check: p.Check,
+		OnOpen: func(s upgrade.Session) { session = s },
+		Core: zws.Options{
+			OnClose: func(_ *zws.Conn, err error) {
+				if !observed {
+					t.Error("session still live at the last driver visit before OnClose")
+				}
+				closed = err
+			},
+			OnComplete: func(tk zws.Ticket) {
+				_ = tk.Return()
+				t.Error("ticket issued after input loss")
+			},
+		},
+	}, other.Middleware())
+	c := dial(t, addr)
+	write(t, c, request)
+	pollNative(t, func() bool { return session.Valid() }, rt)
+	read(t, c, response)
+
+	if want == zws.ErrAbnormal {
+		if err := c.CloseWrite(); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		// Occupy the only waiter so the binding cannot retain the next chunk.
+		held, err := p.Reserve(session.Endpoint(), urex.Resources{Waiters: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(t, c, frame(zws.OpText, "hi"))
+		pollNative(t, func() bool { return closed != nil }, rt)
+		if err := held.Return(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pollNative(t, func() bool { return closed != nil && p.Stats().Residents == 0 }, rt)
+	if closed != want || p.Stats().Used != (urex.Resources{}) {
+		t.Fatalf("observed %t, close %v, policy %+v", observed, closed, p.Stats())
+	}
+}
+
 func TestDenyBeforeAccept(t *testing.T) {
 	for _, phase := range []string{"transport", "driver"} {
 		t.Run(phase, func(t *testing.T) {
@@ -617,6 +704,68 @@ func TestOpeningExpiresWithinTurn(t *testing.T) {
 				t.Fatalf("late decision sent %q, %v", data, err)
 			}
 		})
+	}
+}
+
+func TestShutdownBeforeDisconnect(t *testing.T) {
+	var sessions [2]upgrade.Session
+	var opened, disconnected, completed, closed int
+	var held zws.Ticket
+	o := upgrade.Options{
+		Sessions: len(sessions), Accept: accept,
+		OnOpen: func(s upgrade.Session) {
+			sessions[opened] = s
+			opened++
+		},
+		Core: zws.Options{
+			OnComplete: func(tk zws.Ticket) {
+				completed++
+				r, ok := tk.Observe()
+				if tk != held || !ok || !r.Done || !r.Released || r.Written != 0 || r.WireWritten != 0 || r.Err != zws.ErrClosed {
+					t.Errorf("unexpected completion %+v, held %t", r, tk == held)
+				}
+				if err := tk.Return(); err != nil {
+					t.Error(err)
+				}
+			},
+			OnClose: func(_ *zws.Conn, err error) {
+				closed++
+				if err != zws.ErrAbnormal {
+					t.Errorf("forced close returned %v", err)
+				}
+			},
+		},
+	}
+	rt, _, addr := serverWithDisconnect(t, o, func(context.Context, urex.Conn) {
+		disconnected++
+		if disconnected != 1 {
+			return
+		}
+		// The driver has received Stop, but the sibling endpoint is still
+		// attached. Neither handle may admit work during teardown.
+		if completed != 0 || closed != 0 {
+			t.Error("session callbacks ran before driver cleanup")
+		}
+		for _, s := range sessions {
+			checkStaleSession(t, s)
+		}
+	})
+	for i := range sessions {
+		c := dial(t, addr)
+		write(t, c, request)
+		pollNative(t, func() bool { return opened == i+1 }, rt)
+		read(t, c, response)
+	}
+	var err error
+	held, err = sessions[0].Send(zws.OpText, []byte("queued"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.Shutdown(); err != nil {
+		t.Fatal(err)
+	}
+	if disconnected != 2 || completed != 1 || closed != 2 {
+		t.Fatalf("disconnects %d, completions %d, closes %d", disconnected, completed, closed)
 	}
 }
 

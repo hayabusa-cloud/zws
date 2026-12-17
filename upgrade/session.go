@@ -23,6 +23,7 @@ type resident struct {
 
 // A slot can serve another endpoint only after the old exchange has settled.
 type exchange struct {
+	live                        *Binding // session access can end before a published exchange settles
 	endpoint                    urex.Endpoint
 	conn                        urex.Conn
 	deadline                    time.Time
@@ -45,7 +46,7 @@ type Session struct {
 
 func (s Session) lookup() *resident {
 	x := s.slot
-	if x == nil || x.endpoint != s.endpoint || !x.published || x.detached || x.core.Phase() == zws.WsPhaseClosed {
+	if x == nil || x.live == nil || x.live.stopping || x.endpoint != s.endpoint || x.core.Phase() == zws.WsPhaseClosed {
 		return nil
 	}
 	return x
@@ -73,7 +74,9 @@ func (b *Binding) Session(c *zws.Conn) (Session, bool) {
 	return Session{}, false
 }
 
-// Valid reports whether this handle still refers to an established session that is live.
+// Valid reports whether the session is live. Input loss or unexpected EOF
+// makes an open session stale before OnClose. All sessions become stale when
+// the runtime notifies the binding of shutdown, before disconnect callbacks.
 func (s Session) Valid() bool { return s.lookup() != nil }
 
 // Send admits one text or binary message under [zws.Conn.Send]'s contract.

@@ -54,6 +54,11 @@ func policyFor(t *testing.T, o urex.PolicyOptions[struct{}]) *urex.Policy[struct
 
 func server(t *testing.T, o upgrade.Options, inner ...urex.Middleware) (*urex.Runtime, *upgrade.Binding, string) {
 	t.Helper()
+	return serverWithDisconnect(t, o, func(context.Context, urex.Conn) {}, inner...)
+}
+
+func serverWithDisconnect(t *testing.T, o upgrade.Options, disconnect func(context.Context, urex.Conn), inner ...urex.Middleware) (*urex.Runtime, *upgrade.Binding, string) {
+	t.Helper()
 	if o.Sessions == 0 {
 		o.Sessions = 1
 	}
@@ -68,7 +73,7 @@ func server(t *testing.T, o upgrade.Options, inner ...urex.Middleware) (*urex.Ru
 	cfg.Options = []func(*uring.Options){func(o *uring.Options) { o.Entries = uring.EntriesPico; o.LockedBufferMem = 1 << 18 }}
 	base := urex.Apply(urex.NoopHandler{}, inner...)
 	handler := urex.Apply(base, b.Middleware(), urex.DisconnectMiddleware(func(urex.Handler) func(context.Context, urex.Conn) {
-		return func(context.Context, urex.Conn) {}
+		return disconnect
 	}))
 	rt, err := urex.NewRuntime(handler, cfg)
 	if err != nil {
@@ -123,6 +128,22 @@ func frame(op byte, data string) string {
 	return string(p[:n])
 }
 
+func checkStaleSession(t *testing.T, s upgrade.Session) {
+	t.Helper()
+	if s.Valid() || s.Subprotocol() != nil || s.Core() != nil || s.Endpoint() != (urex.Endpoint{}) {
+		t.Error("stale session still available")
+	}
+	if tk, err := s.Send(zws.OpBinary, nil); err != zws.ErrStale || tk != (zws.Ticket{}) {
+		t.Errorf("stale Send returned ticket %t and error %v", tk != (zws.Ticket{}), err)
+	}
+	if tk, err := s.Ping(nil); err != zws.ErrStale || tk != (zws.Ticket{}) {
+		t.Errorf("stale Ping returned ticket %t and error %v", tk != (zws.Ticket{}), err)
+	}
+	if err := s.Close(zws.CloseNormal, nil, time.Time{}); err != zws.ErrStale {
+		t.Errorf("stale Close returned %v", err)
+	}
+}
+
 func TestColdOpeningAndReuse(t *testing.T) {
 	var current, stale upgrade.Session
 	var b *upgrade.Binding
@@ -166,18 +187,7 @@ func TestColdOpeningAndReuse(t *testing.T) {
 		pollNative(t, func() bool { return closed == i }, rt)
 		read(t, c, "\x88\x00")
 		stale = current
-		if stale.Valid() || stale.Subprotocol() != nil || stale.Core() != nil || stale.Endpoint() != (urex.Endpoint{}) {
-			t.Fatal("stale borrow")
-		}
-		if _, err := stale.Send(zws.OpBinary, nil); err != zws.ErrStale {
-			t.Fatal(err)
-		}
-		if _, err := stale.Ping(nil); err != zws.ErrStale {
-			t.Fatal(err)
-		}
-		if err := stale.Close(1000, nil, time.Time{}); err != zws.ErrStale {
-			t.Fatal(err)
-		}
+		checkStaleSession(t, stale)
 		_ = c.Close()
 	}
 	if opens != 2 || received != 2 || done != 2 {

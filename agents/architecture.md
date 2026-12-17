@@ -42,11 +42,17 @@ The driver validates one request and calls `Accept` with read-only fields borrow
 
 A retained input block prevents another receive on that endpoint. After `OnOpen`, the driver feeds any bytes following the headers to the core. It returns the loan as soon as the core consumes the suffix.
 
+If the shared budget cannot cover an input loan, the stream cannot replay the bytes it already delivered. The affected session becomes stale immediately. The driver reports `zws.ErrBufferFull` through `OnClose`.
+
+An unexpected EOF while the 101 response is pending prevents publication. The driver calls `OnOpenError` with `zws.ErrAbnormal`. On an open session, EOF without a peer Close invalidates the handle immediately. The driver still collects earlier writes and reports the session outcome through `OnClose`.
+
 The driver writes one native record at a time, up to 8 KiB each. It waits for both completion and release, then advances the frame by the exact count. On disconnect, a failed record supplies the write error. Even a successful record can leave an unsent suffix. In that case the driver uses the reason it stopped to finish the ticket.
 
 An input loan and an output record each need a policy reservation. The driver keeps blocked writers in visit order ahead of new handshakes and sends queued by completion callbacks. It continues processing input, deadlines and returns. A later visit that returns a loan or receipt wakes the waiting writers. If the application holds a reservation, call `Wake` on the owner after returning it. [Shared record tests](../upgrade/scheduling_test.go)
 
 ### Disconnect and reconnect
+
+An ordinary disconnect invalidates only that endpoint’s session. When the runtime notifies the binding of shutdown, all its sessions become stale before the first disconnect callback. New commands return `zws.ErrStale`. Collect and return any outstanding tickets as they complete.
 
 The driver waits for the transport to confirm the end of output before completing the final Close. Once both TCP directions end, it checks the clock again. Reaching the deadline yields `zws.ErrDeadline` even if the transport finished earlier.
 
