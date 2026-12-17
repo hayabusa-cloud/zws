@@ -1,0 +1,110 @@
+{
+  "version": 1,
+  "scope": "RFC6455 frame codec parity",
+  "frames": [
+    {
+      "name": "server_text_hello",
+      "encoded": "810568656c6c6f",
+      "fin": true,
+      "opcode": 1,
+      "masked": false,
+      "maskKey": "",
+      "payload": "68656c6c6f"
+    },
+    {
+      "name": "client_masked_text_hello",
+      "encoded": "818537fa213d7f9f4d5158",
+      "fin": true,
+      "opcode": 1,
+      "masked": true,
+      "maskKey": "37fa213d",
+      "payload": "48656c6c6f"
+    },
+    {
+      "name": "server_binary_roundtrip",
+      "encoded": "820401020304",
+      "fin": true,
+      "opcode": 2,
+      "masked": false,
+      "maskKey": "",
+      "payload": "01020304"
+    },
+    {
+      "name": "server_ping_hi",
+      "encoded": "89026869",
+      "fin": true,
+      "opcode": 9,
+      "masked": false,
+      "maskKey": "",
+      "payload": "6869"
+    },
+    {
+      "name": "server_close_normal_ok",
+      "encoded": "880403e86f6b",
+      "fin": true,
+      "opcode": 8,
+      "masked": false,
+      "maskKey": "",
+      "payload": "03e86f6b"
+    },
+    {
+      "name": "empty_final_continuation",
+      "encoded": "8000",
+      "fin": true,
+      "opcode": 0,
+      "masked": false,
+      "maskKey": "",
+      "payload": ""
+    },
+    {
+      "name": "masked_nonfinal_utf8_prefix",
+      "encoded": "018201020304e380",
+      "fin": false,
+      "opcode": 1,
+      "masked": true,
+      "maskKey": "01020304",
+      "payload": "e282"
+    },
+    {
+      "name": "extended_126",
+      "encoded": "827e007e616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161",
+      "fin": true,
+      "opcode": 2,
+      "masked": false,
+      "maskKey": "",
+      "payload": "616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161"
+    }
+  ],
+  "errors": [
+    {
+      "name": "reserved_rsv1",
+      "encoded": "9100",
+      "error": "reserved_bits"
+    },
+    {
+      "name": "reserved_opcode",
+      "encoded": "8300",
+      "error": "protocol_violation"
+    },
+    {
+      "name": "fragmented_ping",
+      "encoded": "0900",
+      "error": "payload_limit"
+    },
+    {
+      "name": "nonminimal_126",
+      "encoded": "827e007d00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "error": "protocol_violation"
+    },
+    {
+      "name": "incomplete_key",
+      "encoded": "81800102",
+      "error": "would_block"
+    },
+    {
+      "name": "incomplete_64bit_length",
+      "encoded": "827f00",
+      "error": "would_block"
+    }
+  ]
+}

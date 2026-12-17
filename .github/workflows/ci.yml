@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  GOWORK: 'off'
+  GOTOOLCHAIN: local
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.x'
+      - name: Portable core, opening grammar and fixtures
+        run: |
+          go test -timeout 120s -count=1 . ./internal/... ./upgrade/internal/handshake
+          go test -race -timeout 120s -count=1 . ./internal/... ./upgrade/internal/handshake
+          go test -timeout 120s -run '^$' -fuzz '^FuzzCoreInput$' -fuzztime=10s -parallel=2 .
+          go test -timeout 120s -run '^$' -fuzz '^FuzzOpening$' -fuzztime=10s -parallel=2 ./upgrade/internal/handshake
+          GOOS=windows GOARCH=amd64 go build . ./internal/offer ./upgrade/internal/handshake
+          GOOS=darwin GOARCH=arm64 go build . ./internal/offer ./upgrade/internal/handshake
+      - name: Pinned native compiler
+        run: bash .github/setup-go.sh
+      - name: Source checks and test executables
+        run: |
+          test -z "$(gofmt -l .)"
+          go mod tidy -diff
+          go vet ./...
+          go list -deps ./upgrade > "$RUNNER_TEMP/upgrade-deps"
+          if grep -E '^code\.hybscloud\.com/zh2(/|$)' "$RUNNER_TEMP/upgrade-deps"; then exit 1; fi
+          mkdir -p "$RUNNER_TEMP/zws-tests/normal" "$RUNNER_TEMP/zws-tests/race"
+          go test -c -o "$RUNNER_TEMP/zws-tests/normal/" ./...
+          go test -race -c -o "$RUNNER_TEMP/zws-tests/race/" ./...
+          for architecture in amd64 arm64 riscv64 loong64; do
+            GOOS=linux GOARCH="$architecture" CGO_ENABLED=0 go build ./...
+          done
+          go version
+          go list -m all
+      - uses: actions/upload-artifact@v7
+        with:
+          name: zws-test-executables
+          path: ${{ runner.temp }}/zws-tests/
+          if-no-files-found: error
+
+  kernel:
+    needs: build
+    runs-on: [self-hosted, linux, x64, urex-runtime]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: zws-test-executables
+          path: ${{ runner.temp }}/zws-tests
+      - name: Real Linux normal and race tests
+        working-directory: ${{ runner.temp }}/zws-tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          minimum=$(printf '%s\n' 6.18 "$(uname -r | cut -d- -f1)" | sort -V | head -1)
+          test "$minimum" = 6.18
+          uname -a
+          for binary in {normal,race}/{zws,offer,testalloc,handshake,urex,upgrade}.test; do
+            chmod u+x "$binary"
+            sha256sum "$binary"
+            "$binary" -test.timeout=120s -test.v | tee "$binary.log"
+            if grep -q -- '--- SKIP:' "$binary.log"; then exit 1; fi
+          done

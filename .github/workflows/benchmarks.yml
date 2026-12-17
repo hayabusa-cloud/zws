@@ -1,0 +1,44 @@
+name: Benchmarks
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  GOWORK: 'off'
+  GOTOOLCHAIN: local
+
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.x'
+      - name: Measure portable workloads
+        run: |
+          set -euo pipefail
+          go version
+          go env GOOS GOARCH
+          lscpu
+          go test -timeout 120s -run '^$' -bench . -benchmem -benchtime=200ms -count=10 . ./upgrade/internal/handshake | tee "$RUNNER_TEMP/bench.txt"
+      - name: Pinned native compiler
+        run: bash .github/setup-go.sh
+      - name: Measure HTTP/2 session service
+        run: |
+          set -euo pipefail
+          go version
+          go test -timeout 120s -run '^$' -bench '^Benchmark(Subprotocols|DeferredInput|SiblingBurst|OrdinaryHTTP2)$' -benchmem -benchtime=200ms -count=10 ./urex | tee "$RUNNER_TEMP/binding.txt"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: benchmark-measurements
+          path: |
+            ${{ runner.temp }}/bench.txt
+            ${{ runner.temp }}/binding.txt
+          if-no-files-found: error
