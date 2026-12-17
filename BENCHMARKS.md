@@ -43,13 +43,15 @@ go test -timeout 120s -count=1 -run '^TestNativeSendAllocations$' ./upgrade
 Use Linux 6.18+ and the stack's atomix intrinsics compiler. The binding benchmarks drive HTTP/2 peers in memory. The native allocation test also exercises the runtime on a real kernel.
 
 ```bash
-go test -timeout 120s -run '^$' -bench '^Benchmark(Subprotocols|DeferredInput|SiblingBurst|OrdinaryHTTP2)$' -benchmem -benchtime=200ms -count=10 ./urex
+go test -timeout 120s -run '^$' -bench '^Benchmark(Subprotocols|DeferredInput|RetainedInput|SessionLookup|SiblingBurst|OrdinaryHTTP2)$' -benchmem -benchtime=200ms -count=10 ./urex
 go test -timeout 180s -run '^$' -bench '^BenchmarkSessionCycle$' -benchmem -benchtime=200ms -count=10 ./urex
 go test -timeout 120s -count=1 -run '^Test(BindingProvisionedAllocations|NativeProvisionedMessageAllocations|SessionTurnCost)$' -v ./urex
 ```
 
 - [BenchmarkSubprotocols](urex/opening_test.go) opens and resets a tunnel with 2, 32 or 256 distinct subprotocols. Each iteration includes both peers, selection and session reuse.
 - [BenchmarkDeferredInput](urex/binding_test.go) delivers one masked message with a one-byte parser quantum. It includes admission, flow control and payload callbacks.
+- [BenchmarkRetainedInput](urex/binding_test.go) keeps 64 KiB queued. Each visit consumes one 64-byte masked frame and admits another. Throughput counts 58 payload bytes per frame.
+- [BenchmarkSessionLookup](urex/slots_test.go) resolves the last opened core to its current session with 1, 32 or 512 active tunnels. Setup and opening occur outside the timed loop.
 - [BenchmarkSiblingBurst](urex/driver_test.go) delivers one message on each of three tunnels and returns all three tickets. Compare one shared HTTP/2 command slot with three slots. The sparse cases keep three tunnels active with 32 or 4,096 sessions provisioned.
 - [BenchmarkOrdinaryHTTP2](urex/slots_test.go) measures a GET and its 204 response through the wrapped HTTP/2 callbacks. Compare empty bindings at both capacities, then keep 128 tunnels open on the larger binding. Only the HTTP/2 parents run during each request.
 - [BenchmarkSessionCycle](urex/session_cost_test.go) compares the callback, fixed and typed edit examples. Each round covers opening, the selected exchanges, ticket returns, the close handshake and retirement. Compare implementations within the same scenario.

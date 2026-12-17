@@ -37,7 +37,7 @@ type session struct {
 	parentEOF, waiting    bool
 	visited               bool // serviced in this manual pass
 	input, protocol       []byte
-	inputStart            int
+	inputStart, pending   int // unread bytes start at inputStart and wrap at len(input)
 	response              [2]zh2.Header
 	opening, outputTicket zh2.Ticket
 	out                   zws.Output
@@ -54,7 +54,7 @@ type Session struct {
 }
 
 func (s Session) lookup() *session {
-	if s.binding == nil {
+	if s.binding == nil || s.binding.stopping {
 		return nil
 	}
 	x := &s.binding.sessions[s.slot]
@@ -126,14 +126,18 @@ func (s Session) Stream() zh2.StreamRef {
 
 // Session returns the current handle for an established core.
 func (b *Binding) Session(c *zws.Conn) (Session, bool) {
-	for i := range b.occupied.each {
-		s := &b.sessions[i]
-		if s.phase == published && s.core == c {
-			h := Session{b, s.generation, i}
-			return h, h.Valid()
-		}
+	if b.occupied.root == 0 {
+		return Session{}, false
 	}
-	return Session{}, false
+	// A miss and a one-slot binding both select slot zero. Check the
+	// exact core before borrowing the current generation.
+	i := b.cores[c]
+	s := &b.sessions[i]
+	if s.core != c || s.phase != published {
+		return Session{}, false
+	}
+	h := Session{b, s.generation, int(i)}
+	return h, h.Valid()
 }
 
 func (b *Binding) allocate(role zws.Role) (*session, error) {
@@ -162,7 +166,7 @@ func (b *Binding) allocate(role zws.Role) (*session, error) {
 // Drop all per-stream references while preserving the provisioned storage
 // and generation. All parent tickets must have been returned.
 func (s *session) release() {
-	*s = session{core: s.core, slot: s.slot, generation: s.generation, input: s.input[:0], protocol: s.protocol[:0]}
+	*s = session{core: s.core, slot: s.slot, generation: s.generation, input: s.input, protocol: s.protocol[:0]}
 }
 
 // An unpublished core has no WebSocket commands or borrowed output. Revoke it

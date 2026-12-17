@@ -14,6 +14,9 @@ import (
 	"code.hybscloud.com/zws"
 )
 
+// The runtime announces shutdown before it runs the first cleanup step.
+func (b *Binding) stop() { b.stopping = true }
+
 // Step services bounded work, or forces cleanup when stopping. The mounted
 // Driver calls it automatically. A manually driven H2 core may call Step on
 // the same owner, using its Ready/Deadline result to arrange the next call.
@@ -24,8 +27,16 @@ import (
 // collection or a callback queues work after the session's turn to send.
 // This includes work queued by OnOpen when a response retry succeeds.
 // Each session gets at most one visit per call.
+//
+// The first stopping call permanently closes WebSocket admission and
+// invalidates session handles before cleanup callbacks run. Keep returning
+// completed tickets and calling Step until it reports Retired. The parent
+// can still serve ordinary HTTP requests.
 func (b *Binding) Step(now time.Time, stopping bool) urex.DriverState {
-	state := urex.DriverState{Retired: stopping}
+	if stopping {
+		b.stop()
+	}
+	state := urex.DriverState{Retired: b.stopping}
 	b.opened = 0
 	// Return every available ticket before a sender can reclaim capacity.
 	// Each occupied slot occurs once, with previous refusals first.
@@ -33,7 +44,7 @@ func (b *Binding) Step(now time.Time, stopping bool) urex.DriverState {
 	// A completion callback may have filled a later slot in this pass.
 	for i := b.occupied.next(0); i >= 0; i = b.occupied.next(i + 1) {
 		s := &b.sessions[i]
-		b.settle(s, now, stopping)
+		b.settle(s, now)
 		if len(b.sessions) == 1 {
 			// A single session needs no offer queue.
 			b.visit(s, now, &state)
@@ -50,7 +61,7 @@ func (b *Binding) Step(now time.Time, stopping bool) urex.DriverState {
 	for _, i := range work[:n] {
 		s := &b.sessions[i]
 		s.waiting = b.visit(s, now, &state)
-		if !b.mounted {
+		if b.parent == nil {
 			s.visited = s.phase != sessionFree
 		}
 		if s.waiting {
@@ -107,7 +118,7 @@ func (b *Binding) visit(s *session, now time.Time, state *urex.DriverState) bool
 				b.fail(s, zws.ErrAbnormal)
 			}
 		default:
-			if len(s.input) != 0 || s.inputEnd || s.core.Phase() == zws.WsPhaseClosing {
+			if s.pending != 0 || s.inputEnd || s.core.Phase() == zws.WsPhaseClosing {
 				b.read(s, now, state)
 			}
 			if s.core.Phase() != zws.WsPhaseClosed && s.outputTicket == (zh2.Ticket{}) {
@@ -150,8 +161,8 @@ func scheduleDeadline(state *urex.DriverState, deadline time.Time) {
 
 // zh2 copies DATA on admission. Keep the WebSocket output cursor until
 // the final byte count is known, then advance it once before ticket return.
-func (b *Binding) settle(s *session, now time.Time, stopping bool) {
-	if (stopping || s.stream.Connection().Closed()) && !s.preserveEnd() {
+func (b *Binding) settle(s *session, now time.Time) {
+	if (b.stopping || s.stream.Connection().Closed()) && !s.preserveEnd() {
 		b.fail(s, zws.ErrAbnormal)
 	}
 	if s.opening != (zh2.Ticket{}) {
@@ -166,7 +177,7 @@ func (b *Binding) settle(s *session, now time.Time, stopping bool) {
 	}
 	// Mark the slot before Advance can run callbacks. No callback runs
 	// between this mark and Observe. The mounted driver retains its own wakes.
-	if !b.mounted {
+	if b.parent == nil {
 		s.visited = false
 		b.collected = s.slot + 1
 	}
@@ -198,20 +209,23 @@ func (b *Binding) retryOpening(s *session, now time.Time) {
 
 // End belongs after the last byte, including a suffix retained across visits.
 func (b *Binding) read(s *session, now time.Time, state *urex.DriverState) {
-	if len(s.input) > 0 {
-		n, err := s.core.Input(s.input[s.inputStart:], b.opts.Quantum)
+	if s.pending > 0 {
+		first := min(s.pending, len(s.input)-s.inputStart)
+		n, err := s.core.InputPair(s.input[s.inputStart:s.inputStart+first], s.input[:s.pending-first], b.opts.Quantum)
+		s.pending -= n
 		s.inputStart += n
-		if s.inputStart == len(s.input) {
-			s.input = s.input[:0]
+		if s.pending == 0 {
 			s.inputStart = 0
+		} else if s.inputStart >= len(s.input) {
+			s.inputStart -= len(s.input)
 		}
 		if failed(err) {
 			b.fail(s, err)
-		} else if len(s.input) > 0 {
+		} else if s.pending > 0 {
 			state.Ready = true
 		}
 	}
-	end := s.inputEnd && len(s.input) == 0
+	end := s.inputEnd && s.pending == 0
 	if s.core.Phase() == zws.WsPhaseClosing {
 		arm := s.core.Deadline().IsZero()
 		if arm || end {
@@ -231,7 +245,7 @@ func (b *Binding) read(s *session, now time.Time, state *urex.DriverState) {
 // A mounted turn can start before Close is requested or cross the deadline
 // before settlement. A manual owner supplies one sample for the whole turn.
 func (b *Binding) closeTime(now time.Time) time.Time {
-	if b.mounted {
+	if b.parent != nil {
 		return time.Now()
 	}
 	return now

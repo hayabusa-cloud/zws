@@ -3,7 +3,7 @@
 - One serialized caller owns each connection and its tickets/output. Input/output service and reuse are not reentrant.
 - Mask and Check must not reenter the connection; Check is pure. Receive Check returns nil or a terminal failure and cannot pause delivery. Wake only schedules service. Notification callbacks may issue commands and return completed tickets.
 - Message, chunk, Pong and peer-Close data are read-only callback-scoped borrows. These slices have capacity equal to their length. The same bound applies to the send guard’s payload and the synchronous writer’s encoded frame. Copy bytes that must outlive their callback.
-- `Conn.Input` never modifies caller bytes. Retain exactly its unconsumed suffix. Returned progress is independent of `ErrMore` or `ErrWouldBlock`.
+- `Conn.Input` and `Conn.InputPair` leave caller bytes unchanged. The pair shares one step budget and returns one count across both slices. Retain exactly the unconsumed suffix. Returned progress is independent of `ErrMore` or `ErrWouldBlock`.
 - Chunks are callback-scoped and provisional until End. Assembly publishes only valid complete messages. Retaining callback data requires an application-owned copy.
 - `Send` reserves space and copies the bytes before returning success. On refusal, the caller still owns the unsent command. After success, retrying the command would send it twice.
 - One Output holds immutable wire bytes until exact completion. Abort does not release a live lower reader. Tickets remain returnable after closure.

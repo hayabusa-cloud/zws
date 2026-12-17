@@ -28,16 +28,21 @@ import (
 // borrowed for its call; a selected protocol must remain valid until copied
 // immediately after return. No extension is negotiated. Use the Session
 // passed to OnOpen to issue WebSocket commands.
-// OnOpenError reports a refused or failed opening, including [zws.ErrDeadline]
-// if a pending opening times out. The binding handles the stream reset even
-// when the server has no free session slot. OpenTimeout and CloseTimeout each
-// default to five seconds. A mounted client's OpenTimeout starts when
-// HTTP/2 admits the request. A mounted server starts the timer when its
-// response first blocks. A pending opening must finish before the deadline.
+//
+// OnOpenError reports a refused or failed opening. A pending opening that
+// times out reports [zws.ErrDeadline]. After the binding stops, an incoming
+// WebSocket request reports [zws.ErrClosed] without calling Accept.
+// The binding resets the stream even when the server has no free session slot.
+//
+// OpenTimeout and CloseTimeout default to five seconds each.
+// A mounted client starts OpenTimeout when HTTP/2 admits the request.
+// A mounted server starts the timer when its response first blocks.
+// A pending opening must finish before the deadline.
 // CloseTimeout starts when the driver first sees a closing session without
 // a deadline. The first deadline stays in effect. See [Binding.Step] for
 // manual service.
-// Core callbacks follow the zws.Options contract; serialize every operation.
+//
+// Core callbacks follow the [zws.Options] contract. Serialize every operation.
 // When an outbound opening finds every session slot occupied, the next slot
 // release also calls Core.Wake, if set. Schedule a recheck of all pending
 // openings on the owner. A wake reserves no slot.
@@ -55,23 +60,25 @@ type Options struct {
 // and Middleware are cold, one-time assembly operations. Other HTTP streams
 // continue to the original H2 callbacks; this binding returns only its tickets.
 type Binding struct {
-	opts             Options
-	hooks            zh2.Options
-	sessions         []session
-	occupied         sessionSlots
-	streams          routes[zh2.StreamRef]
-	tickets          routes[zh2.Ticket]
-	protocols        []string      // borrowed names during one opening check
-	waiting          []uint16      // refused parent commands, in service order
-	rejecting        zh2.StreamRef // opening being reset before it has a session
-	driver           *urex.Driver
-	parent           *h2urex.Binding
-	runtime          *urex.Runtime
-	wrapped, mounted bool
-	openBlocked      bool   // a client needs a wake when a session slot becomes free
-	revisit          bool   // work arrived after its turn in a manual pass
-	collected        uint16 // exclusive end of the slots checked for parent results
-	opened           uint16 // exclusive end of client slots admitted during a manual pass
+	opts        Options
+	hooks       zh2.Options
+	sessions    []session
+	cores       map[*zws.Conn]uint16 // fixed at construction, independent of publication
+	occupied    sessionSlots
+	streams     routes[zh2.StreamRef]
+	tickets     routes[zh2.Ticket]
+	protocols   []string      // borrowed names during one opening check
+	waiting     []uint16      // refused parent commands, in service order
+	rejecting   zh2.StreamRef // opening being reset before it has a session
+	driver      *urex.Driver
+	parent      *h2urex.Binding // nil during manual service
+	runtime     *urex.Runtime
+	wrapped     bool
+	stopping    bool   // admission ends before the first cleanup callback
+	openBlocked bool   // a client needs a wake when a session slot becomes free
+	revisit     bool   // work arrived after its turn in a manual pass
+	collected   uint16 // exclusive end of the slots checked for parent results
+	opened      uint16 // exclusive end of client slots admitted during a manual pass
 }
 
 const protocolBytes = 1024
@@ -110,10 +117,11 @@ func New(o Options) (*Binding, error) {
 		b.tickets = newRoutes[zh2.Ticket](2 * o.Sessions)
 	}
 	if o.Sessions > 1 {
+		b.cores = make(map[*zws.Conn]uint16, o.Sessions)
 		b.waiting = make([]uint16, 0, o.Sessions)
 	}
 	var err error
-	b.driver, err = urex.NewDriver(urex.DriverOptions{Step: b.Step})
+	b.driver, err = urex.NewDriver(urex.DriverOptions{Step: b.Step, Stop: b.stop})
 	if err != nil {
 		return nil, err
 	}
@@ -135,8 +143,11 @@ func New(o Options) (*Binding, error) {
 		if err != nil {
 			return nil, err
 		}
+		if b.cores != nil {
+			b.cores[s.core] = s.slot
+		}
 		s.discardOpening(zws.ErrClosed)
-		s.input = make([]byte, 0, o.InputBytes)
+		s.input = make([]byte, o.InputBytes)
 		s.protocol = make([]byte, 0, protocolBytes)
 	}
 	return b, nil
@@ -178,10 +189,10 @@ func (b *Binding) Wrap(o zh2.Options) (zh2.Options, error) {
 // mounts that same owner's wire provider, both drivers and mandatory cleanup.
 // Call parent.Configure before NewRuntime; do not mount the parent separately.
 func (b *Binding) Middleware(parent *h2urex.Binding) urex.Middleware {
-	if !b.wrapped || b.mounted || parent == nil {
+	if !b.wrapped || b.parent != nil || parent == nil {
 		panic("zws/urex: invalid binding assembly")
 	}
-	b.mounted, b.parent = true, parent
+	b.parent = parent
 	h2 := parent.Middleware(b)
 	return func(next urex.Handler) urex.Handler { return h2(b.driver.Middleware()(next)) }
 }
@@ -242,25 +253,25 @@ func failed(err error) bool {
 // Feed borrowed bytes directly only when no earlier input is pending.
 // Own the unconsumed suffix before returning to the HTTP/2 callback.
 func (s *session) receive(p []byte, end bool, quantum int) error {
-	if len(s.input) == 0 {
+	if s.pending == 0 {
 		n, err := s.core.Input(p, quantum)
 		if failed(err) {
 			return err
 		}
 		p = p[n:]
 	}
-	pending := len(s.input) - s.inputStart
-	if len(p) > cap(s.input)-pending {
+	if len(p) > len(s.input)-s.pending {
 		return zws.ErrBufferFull
 	}
-	if len(p) > cap(s.input)-len(s.input) {
-		copy(s.input, s.input[s.inputStart:])
-		s.input = s.input[:pending]
-		s.inputStart = 0
+	if len(p) != 0 {
+		tail := s.inputStart + s.pending
+		if tail >= len(s.input) {
+			tail -= len(s.input)
+		}
+		n := copy(s.input[tail:], p)
+		copy(s.input, p[n:])
+		s.pending += len(p)
 	}
-	tail := len(s.input)
-	s.input = s.input[:tail+len(p)]
-	copy(s.input[tail:], p)
 	s.inputEnd = s.inputEnd || end
 	return nil
 }

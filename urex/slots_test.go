@@ -8,6 +8,7 @@ package urex_test
 
 import (
 	"bytes"
+	"strconv"
 	"testing"
 	"time"
 
@@ -40,6 +41,9 @@ func TestSessionSparseOrder(t *testing.T) {
 		p.open(t)
 	}
 	first := clients[0].Core()
+	if _, ok := p.b.Session(first); ok {
+		t.Fatal("foreign core matched a server slot")
+	}
 	for _, s := range clients[:last] {
 		if err := s.Stream().Reset(zh2.ErrCodeCancel); err != nil {
 			t.Fatal(err)
@@ -48,10 +52,16 @@ func TestSessionSparseOrder(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if _, ok := p.a.Session(first); ok {
+		t.Fatal("unpublished slot matched a retired session")
+	}
 	p.open(t)
 	survivor, replacement := clients[last], clients[last+1]
 	if replacement.Core() != first || clients[0].Valid() || !survivor.Valid() {
 		t.Fatal("unexpected session reuse")
+	}
+	if s, ok := p.a.Session(first); !ok || s != replacement {
+		t.Fatal("missing replacement session")
 	}
 	if s, ok := p.a.Session(survivor.Core()); !ok || s != survivor {
 		t.Fatal("missing surviving session")
@@ -145,6 +155,29 @@ func TestSessionOpeningSweep(t *testing.T) {
 	}
 	if state := p.a.Step(due, true); !state.Retired || state.Ready || !state.Deadline.IsZero() {
 		t.Fatalf("pending opening after collection: %+v", state)
+	}
+}
+
+func BenchmarkSessionLookup(b *testing.B) {
+	for _, n := range []int{1, 32, 512} {
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			client, server := provisionSessions(n), provisionSessions(n)
+			var last wsurex.Session
+			server.Accept = accept
+			server.OnOpen = func(s wsurex.Session) { last = s }
+			parent := zh2.Options{Streams: n}
+			p := newPairWithParents(b, client, server, parent, parent)
+			for range n {
+				p.open(b)
+			}
+			core := last.Core()
+			b.ReportAllocs()
+			for b.Loop() {
+				if got, ok := p.b.Session(core); !ok || got != last {
+					b.Fatal("session lookup failed")
+				}
+			}
+		})
 	}
 }
 

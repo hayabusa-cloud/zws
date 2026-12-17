@@ -925,6 +925,9 @@ func testBindingAllocations(t *testing.T, slots int) {
 		if e := p.pump(); e != nil {
 			panic(e)
 		}
+		if h, ok := p.b.Session(b.Core()); !ok || h != b {
+			panic("lost session after opening")
+		}
 		if slots == 1 {
 			// Include registration and delivery of the session capacity wake.
 			if _, e := p.a.Open(p.client, request); e != iox.ErrWouldBlock {
@@ -1032,6 +1035,137 @@ func TestBindingCopiesInputSuffix(t *testing.T) {
 	}
 	if !bytes.Equal(received, []byte("suffixok")) {
 		t.Fatal(string(received))
+	}
+}
+
+// Refill exactly the bytes consumed by each parser step. Moving the
+// storage boundary must not split the second frame's header or payload,
+// spend another step, or apply END_STREAM before Close.
+func TestBindingWrappedInput(t *testing.T) {
+	var wire [30]byte
+	for i, body := range []string{"abcdef", "ghijkl"} {
+		zws.EncodeFrame(wire[i*12:], true, zws.OpBinary, true, [4]byte{1, 2, 3, byte(i)}, []byte(body))
+	}
+	zws.EncodeFrame(wire[24:], true, zws.OpClose, true, [4]byte{4, 3, 2, 1}, nil)
+	for capacity := 11; capacity <= 27; capacity++ {
+		t.Run(strconv.Itoa(capacity), func(t *testing.T) {
+			var stream zh2.StreamRef
+			var got []string
+			var closed bool
+			p := newPair(t, wsurex.Options{Sessions: 1, OnOpen: func(s wsurex.Session) { stream = s.Stream() }},
+				wsurex.Options{Sessions: 1, Accept: accept, Quantum: 1, InputBytes: capacity, Core: zws.Options{
+					Check: func(e zws.Event) error {
+						if !e.Chunk.Begin || !e.Chunk.End || len(e.Chunk.Data) != 6 {
+							return zws.ErrProtocolViolation
+						}
+						return nil
+					},
+					OnChunk:     func(_ *zws.Conn, x zws.Chunk) { got = append(got, string(x.Data)) },
+					OnPeerClose: func(_ *zws.Conn, _ uint16, _ []byte) { got = append(got, "close") },
+					OnClose: func(_ *zws.Conn, err error) {
+						if err != nil || closed {
+							t.Fatalf("unexpected close: %v", err)
+						}
+						closed = true
+					},
+				}}, zh2.Options{})
+			p.open(t)
+			left := wire[:]
+			send := func(n int) {
+				if len(left) == 0 {
+					return
+				}
+				n = min(n, len(left))
+				if _, err := stream.SendData(left[:n], n == len(left)); err != nil {
+					t.Fatal(err)
+				}
+				left = left[n:]
+				if moved, err := transport(p.client, p.server); !moved || err != nil {
+					t.Fatalf("DATA transfer %t %v", moved, err)
+				}
+			}
+			send(capacity + 2) // The first callback consumes the base header.
+			for i, n := range []int{4, 6, 2, 4, 6, 2, 4} {
+				if state := p.b.Step(p.now, false); state.Ready != (i < 6) {
+					t.Fatalf("step %d ready=%t, events %q", i, state.Ready, got)
+				}
+				send(n)
+			}
+			if len(got) != 3 || got[0] != "abcdef" || got[1] != "ghijkl" || got[2] != "close" {
+				t.Fatalf("events %q", got)
+			}
+			// HTTP/2 can return flow credit ahead of the response Close.
+			for {
+				moved, err := transport(p.server, p.client)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !moved {
+					break
+				}
+			}
+			p.b.Step(p.now, false)
+			if !closed {
+				t.Fatal("missing ordered end")
+			}
+		})
+	}
+}
+
+// Keep 64 KiB pending while the owner consumes and replaces one masked frame
+// per visit. Include both HTTP/2 directions so credit is returned as usual.
+func BenchmarkRetainedInput(b *testing.B) {
+	var stream zh2.StreamRef
+	var received, sent int
+	p := newPair(b, wsurex.Options{Sessions: 1, OnOpen: func(s wsurex.Session) { stream = s.Stream() }},
+		wsurex.Options{Sessions: 1, Accept: accept, Quantum: 3, Core: zws.Options{
+			OnChunk: func(_ *zws.Conn, c zws.Chunk) {
+				if !c.Begin || !c.End || len(c.Data) != 58 || c.Data[0] != byte(received) {
+					b.Fatalf("frame %d out of order", received)
+				}
+				received++
+			},
+		}}, zh2.Options{})
+	p.open(b)
+	var block [256 * 64]byte
+	for i := range 256 {
+		var payload [58]byte
+		payload[0] = byte(i)
+		zws.EncodeFrame(block[64*i:], true, zws.OpBinary, true, [4]byte{1, 2, 3, byte(i)}, payload[:])
+	}
+	send := func(data []byte) {
+		if _, err := stream.SendData(data, false); err != nil {
+			b.Fatal(err)
+		}
+		sent += len(data) / 64
+		if moved, err := transport(p.client, p.server); err != nil || !moved {
+			b.Fatal("DATA", err)
+		}
+		for {
+			moved, err := transport(p.server, p.client)
+			if err != nil {
+				b.Fatal(err)
+			}
+			if !moved {
+				break
+			}
+		}
+	}
+	for range 4 {
+		send(block[:])
+	}
+	send(block[:64])
+	b.ReportAllocs()
+	b.SetBytes(58)
+	for b.Loop() {
+		if !p.b.Step(p.now, false).Ready || sent-received != 1023 {
+			b.Fatal("unexpected backlog")
+		}
+		i := (sent % 256) * 64
+		send(block[i : i+64])
+	}
+	if err := p.pump(); err != nil || sent != received {
+		b.Fatalf("delivered %d of %d: %v", received, sent, err)
 	}
 }
 

@@ -34,7 +34,7 @@ jobs:
         run: |
           set -euo pipefail
           go version
-          go test -timeout 120s -run '^$' -bench '^Benchmark(Subprotocols|DeferredInput|SiblingBurst|OrdinaryHTTP2)$' -benchmem -benchtime=200ms -count=10 ./urex | tee "$RUNNER_TEMP/binding.txt"
+          go test -timeout 120s -run '^$' -bench '^Benchmark(Subprotocols|DeferredInput|RetainedInput|SessionLookup|SiblingBurst|OrdinaryHTTP2)$' -benchmem -benchtime=200ms -count=10 ./urex | tee "$RUNNER_TEMP/binding.txt"
       - uses: actions/upload-artifact@v7
         with:
           name: benchmark-measurements

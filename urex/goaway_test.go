@@ -18,6 +18,102 @@ import (
 	wsurex "code.hybscloud.com/zws/urex"
 )
 
+func TestStoppedBindingKeepsHTTPAvailable(t *testing.T) {
+	var refused, resets, responses int
+	client := wsurex.Options{OnOpenError: func(zh2.StreamRef, error) { resets++ }}
+	server := wsurex.Options{
+		Accept: func(zh2.StreamRef, []zh2.Header) (string, error) {
+			t.Error("late CONNECT reached Accept")
+			return "chat", nil
+		},
+		OnOpenError: func(_ zh2.StreamRef, err error) {
+			refused++
+			if err != zws.ErrClosed {
+				t.Errorf("late CONNECT returned %v", err)
+			}
+		},
+	}
+	p := newPairWithParents(t, client, server, zh2.Options{
+		OnHeaders: func(_ zh2.StreamRef, headers []zh2.Header, end bool) {
+			if end && len(headers) > 0 && headers[0] == (zh2.Header{Name: ":status", Value: "200"}) {
+				responses++
+			}
+		},
+	}, zh2.Options{
+		Commands: 1,
+		OnReset:  func(zh2.StreamRef, uint32) { t.Error("WebSocket reset reached HTTP handler") },
+		OnHeaders: func(r zh2.StreamRef, _ []zh2.Header, _ bool) {
+			if _, err := r.SendHeaders([]zh2.Header{{Name: ":status", Value: "200"}}, true); err != nil {
+				t.Errorf("ordinary HTTP response failed: %v", err)
+			}
+		},
+	})
+	if _, err := p.a.Open(p.client, request); err != nil {
+		t.Fatal(err)
+	}
+	if !p.b.Step(p.now, true).Retired {
+		t.Fatal("idle server did not retire")
+	}
+	// Only the HTTP/2 parent runs from here. Nobody can return a new
+	// WebSocket response ticket to its single command slot.
+	flushParent(t, p.client, p.server)
+	flushParent(t, p.server, p.client)
+	get := []zh2.Header{{Name: ":method", Value: "GET"}, {Name: ":scheme", Value: "http"}, {Name: ":authority", Value: "localhost"}, {Name: ":path", Value: "/"}}
+	if _, _, err := p.client.Request(get, true); err != nil {
+		t.Fatal(err)
+	}
+	flushParent(t, p.client, p.server)
+	flushParent(t, p.server, p.client)
+	if refused != 1 || resets != 1 || responses != 1 {
+		t.Fatalf("refusals %d, peer resets %d, HTTP responses %d", refused, resets, responses)
+	}
+}
+
+func TestBindingStopWithHeldTicket(t *testing.T) {
+	var p *pair
+	var sibling wsurex.Session
+	var closes int
+	checkOpen := func() {
+		t.Helper()
+		if r, err := p.a.Open(p.client, request); r != (zh2.StreamRef{}) || err != zws.ErrClosed {
+			t.Errorf("opening during shutdown returned stream %d, %v", r.ID(), err)
+		}
+	}
+	p = newPair(t, wsurex.Options{
+		Sessions: 3, // Leave a free slot for a retry from the first close callback.
+		OnOpen:   func(s wsurex.Session) { sibling = s },
+		Core: zws.Options{OnClose: func(*zws.Conn, error) {
+			closes++
+			if closes == 1 {
+				checkOpen()
+				if _, err := sibling.Send(zws.OpText, []byte("late")); err != zws.ErrStale {
+					t.Errorf("sibling send returned %v", err)
+				}
+			}
+		}},
+	}, wsurex.Options{Accept: accept}, zh2.Options{})
+	p.open(t)
+	p.open(t)
+	held, err := sibling.Send(zws.OpText, []byte("queued"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state := p.a.Step(p.now, true); state.Retired || closes != 2 {
+		t.Fatalf("shutdown with held ticket: %+v, closes %d", state, closes)
+	}
+	if r, ok := held.Observe(); !ok || !r.Done || r.Err != zws.ErrClosed {
+		t.Fatalf("queued command result %+v, valid %t", r, ok)
+	}
+	if err := held.Return(); err != nil {
+		t.Fatal(err)
+	}
+	// A later turn cannot undo the stop, even without another stop signal.
+	if !p.a.Step(p.now, false).Retired {
+		t.Fatal("ticket return did not allow retirement")
+	}
+	checkOpen()
+}
+
 func TestClientOpeningAfterDrain(t *testing.T) {
 	for _, slots := range []int{1, 2} {
 		for _, peer := range []bool{false, true} {

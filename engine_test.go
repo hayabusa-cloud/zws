@@ -94,6 +94,91 @@ func TestCoreStreamingRolesAndFragments(t *testing.T) {
 	}
 }
 
+func TestInputPair(t *testing.T) {
+	for _, role := range []zws.Role{zws.ServerRole, zws.ClientRole} {
+		masked := role == zws.ServerRole
+		body := bytes.Repeat([]byte("abcdefg"), 19)
+		wire := wsframe(false, zws.OpBinary, body, masked)
+		header := len(wire) - len(body)
+		want := append(body, "end"...)
+		wire = append(wire, wsframe(true, zws.OpPong, []byte("ok"), masked)...)
+		wire = append(wire, wsframe(true, zws.OpContinuation, []byte("end"), masked)...)
+		// Stop halfway through the next header. A split cannot turn this
+		// wait into an extra parser step or change a guard's chunk.
+		wire = append(wire, 0x82)
+		for cut := 0; cut <= len(wire); cut++ {
+			a, b := bytes.Clone(wire[:cut]), bytes.Clone(wire[cut:])
+			var got []byte
+			var pongs, chunks int
+			c := engine(t, role, zws.Options{
+				Commands: 1, SendBytes: 16, ChunkBytes: 7,
+				Check: func(e zws.Event) error {
+					if !e.Chunk.End && len(e.Chunk.Data) != 7 {
+						t.Fatalf("cut %d split chunk %q", cut, e.Chunk.Data)
+					}
+					return nil
+				},
+				OnChunk: func(_ *zws.Conn, x zws.Chunk) {
+					if x.Begin != (chunks == 0) || x.End != (chunks == 19) || cap(x.Data) != len(x.Data) {
+						t.Fatalf("cut %d chunk %d: %+v", cut, chunks, x)
+					}
+					chunks++
+					got = append(got, x.Data...)
+				},
+				OnPong: func(_ *zws.Conn, p []byte) {
+					if string(p) != "ok" || chunks != 19 {
+						t.Fatalf("cut %d pong %q after %d chunks", cut, p, chunks)
+					}
+					pongs++
+				},
+			})
+			// Two header steps, then one payload step.
+			n, err := c.InputPair(a, b, 3)
+			if n != header+7 || err != iox.ErrMore || chunks != 1 {
+				t.Fatalf("role %d cut %d: %d %v, chunks %d", role, cut, n, err, chunks)
+			}
+			m, err := c.InputPair(a[min(n, cut):], b[max(n-cut, 0):], 32)
+			if n+m != len(wire) || err != iox.ErrWouldBlock || pongs != 1 || chunks != 20 || !bytes.Equal(got, want) {
+				t.Fatalf("role %d cut %d: %d %v, pongs %d, chunks %d", role, cut, n+m, err, pongs, chunks)
+			}
+			if !bytes.Equal(a, wire[:cut]) || !bytes.Equal(b, wire[cut:]) {
+				t.Fatalf("input changed at cut %d", cut)
+			}
+		}
+	}
+}
+
+func TestInputPairStopsAtGuard(t *testing.T) {
+	reject := errors.New("rejected")
+	checked := 0
+	c := engine(t, zws.ServerRole, zws.Options{
+		ChunkBytes: 4,
+		Check: func(e zws.Event) error {
+			checked++
+			if string(e.Chunk.Data) != "abcd" {
+				t.Fatalf("guard saw %q", e.Chunk.Data)
+			}
+			return reject
+		},
+		OnChunk: func(*zws.Conn, zws.Chunk) { t.Fatal("rejected chunk delivered") },
+	})
+	wire := wsframe(true, zws.OpBinary, []byte("abcdef"), true)
+	if n, err := c.InputPair(wire[:1], wire[1:], 0); n != 0 || err != iox.ErrMore {
+		t.Fatalf("zero budget: %d %v", n, err)
+	}
+	// The first step spans the cut. The second runs out of mask bytes.
+	if n, err := c.InputPair(wire[:1], wire[1:4], 2); n != 4 || err != iox.ErrWouldBlock {
+		t.Fatalf("partial key: %d %v", n, err)
+	}
+	// Finish the key, then join only the first four payload bytes.
+	if n, err := c.InputPair(wire[4:7], wire[7:], 3); n != 6 || err != reject || checked != 1 {
+		t.Fatalf("guard: %d %v, checked %d", n, err, checked)
+	}
+	if n, err := c.InputPair(wire[10:11], wire[11:], 1); n != 0 || err != zws.ErrClosed {
+		t.Fatalf("closed: %d %v", n, err)
+	}
+}
+
 func TestCoreLargeFrameAndAtomicAssembly(t *testing.T) {
 	p := bytes.Repeat([]byte("a"), 70000)
 	n := 0
@@ -1054,6 +1139,10 @@ func TestCoreProvisionedAllocations(t *testing.T) {
 		input := wsframe(true, zws.OpText, p, role == zws.ServerRole)
 		run := func() {
 			if _, err := c.Input(input, 100); err != nil {
+				panic(err)
+			}
+			cut := len(input) - len(p) + 3
+			if _, err := c.InputPair(input[:cut], input[cut:], 100); err != nil {
 				panic(err)
 			}
 			ticket, err := c.Send(zws.OpText, p)

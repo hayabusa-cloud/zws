@@ -274,6 +274,45 @@ func TestOpenEndpointBeforeMount(t *testing.T) {
 	}
 }
 
+func TestNativeStopBeforeFirstCleanupStep(t *testing.T) {
+	sr, _ := native(t, wsurex.Options{Accept: accept}, nil)
+	var client *wsurex.Binding
+	var endpoint urex.Endpoint
+	var ready bool
+	var retry zh2.StreamRef
+	var cause error
+	// Register the application after the WebSocket driver. Its stop
+	// callback runs while the HTTP/2 endpoint is still attached.
+	app, err := urex.NewDriver(urex.DriverOptions{
+		Step: func(_ time.Time, stop bool) urex.DriverState { return urex.DriverState{Retired: stop} },
+		Stop: func() {
+			if ready {
+				retry, cause = client.OpenEndpoint(endpoint, request)
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cr, client := nativeWithDriver(t, wsurex.Options{}, roleParent(1),
+		func(*wsurex.Binding, *zh2.Conn) { ready = true }, app, false)
+	conn, err := cr.Connect("tcp4", listen(t, sr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pollNative(t, func() bool { return ready }, cr, sr)
+	var ok bool
+	if endpoint, ok = cr.Endpoint(conn); !ok {
+		t.Fatal("missing client endpoint")
+	}
+	if err := cr.Shutdown(); err != nil {
+		t.Fatal(err)
+	}
+	if retry != (zh2.StreamRef{}) || cause != zws.ErrClosed {
+		t.Fatalf("opening from later stop callback returned stream %d, %v", retry.ID(), cause)
+	}
+}
+
 func TestNativeForcedShutdownRevokesChild(t *testing.T) {
 	var server wsurex.Session
 	var core *zws.Conn

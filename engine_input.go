@@ -117,6 +117,50 @@ func (c *Conn) Input(p []byte, quantum int) (n int, err error) {
 	return n, nil
 }
 
+// InputPair reads first followed by second as one read-only input to [Conn.Input].
+// The two slices share a step budget. Their boundary does not split a header,
+// a callback chunk or a guard check. The returned count spans both slices.
+// For example, a circular buffer can advance its head by n after one call.
+func (c *Conn) InputPair(first, second []byte, quantum int) (n int, err error) {
+	if len(second) == 0 || quantum < 1 || c.phase == WsPhaseClosed || c.inputEnded {
+		return c.Input(first, quantum)
+	}
+	// While the cut is ahead, give Input one whole parser step at a time.
+	// At most one step straddles the cut. Its header or payload already
+	// has space on the connection, even when ChunkBytes is one.
+	for n < len(first) {
+		p := first[n:]
+		x := &c.input
+		if !x.parsed {
+			end := max(2, x.headerSize)
+			if len(p) < end-x.headerN {
+				p = joinInput(x.header[x.headerN:end], p, second)
+			}
+		} else if len(p) < len(c.scratch) && uint64(len(p)) < x.left {
+			size := min(uint64(len(c.scratch)), x.left)
+			p = joinInput(c.scratch[:size], p, second)
+		}
+		k, err := c.Input(p, 1)
+		n += k
+		// A terminal callback or the last byte fixes the result. Otherwise
+		// only the joined input can determine whether a suffix remains.
+		if c.phase == WsPhaseClosed || n == len(first)+len(second) {
+			return n, err
+		}
+		quantum--
+		if quantum == 0 {
+			return n, iox.ErrMore
+		}
+	}
+	k, err := c.Input(second[n-len(first):], quantum)
+	return n + k, err
+}
+
+func joinInput(dst, first, second []byte) []byte {
+	n := copy(dst, first)
+	return dst[:n+copy(dst[n:], second)]
+}
+
 func (c *Conn) parseHeader() error {
 	x := &c.input
 	h := x.header[:]

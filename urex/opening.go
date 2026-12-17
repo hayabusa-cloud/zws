@@ -32,7 +32,8 @@ var ErrOpening = errors.New("zws/urex: WebSocket opening rejected")
 // A mounted binding accepts only a core borrowed from its own parent.
 // For work deferred past the borrowing callback, use [Binding.OpenEndpoint].
 // For a valid request, a draining parent returns [zh2.ErrDraining] even
-// when all sessions are in use.
+// when all sessions are in use. On a live parent, a stopped WebSocket
+// binding returns [zws.ErrClosed].
 // On [iox.ErrWouldBlock], keep the request and retry after a relevant change.
 // Core.Wake signals session capacity. The parent and policy owners signal
 // their own changes. Only a nil error admits the request.
@@ -76,6 +77,9 @@ func (b *Binding) open(c *zh2.Conn, e urex.Endpoint, headers []zh2.Header) (zh2.
 	if c.Draining() {
 		return zh2.StreamRef{}, zh2.ErrDraining
 	}
+	if b.stopping {
+		return zh2.StreamRef{}, zws.ErrClosed
+	}
 	s, err := b.allocate(zws.ClientRole)
 	if err != nil {
 		return zh2.StreamRef{}, err
@@ -97,7 +101,9 @@ func (b *Binding) open(c *zh2.Conn, e urex.Endpoint, headers []zh2.Header) (zh2.
 
 func (b *Binding) headers(r zh2.StreamRef, hs []zh2.Header, end bool) {
 	if s := b.find(r); s != nil {
-		if s.revoked || s.core.Phase() == zws.WsPhaseClosed {
+		// After Stop the driver settles pending openings, even if the
+		// parent has a response ready before the first cleanup step.
+		if b.stopping || s.revoked || s.core.Phase() == zws.WsPhaseClosed {
 			return
 		}
 		if s.phase != clientOpening {
@@ -124,6 +130,12 @@ func (b *Binding) headers(r zh2.StreamRef, hs []zh2.Header, end bool) {
 		if b.hooks.OnHeaders != nil {
 			b.hooks.OnHeaders(r, hs, end)
 		}
+		return
+	}
+	// The parent can outlive the WebSocket driver. Refuse a late CONNECT
+	// without reserving a response ticket that nobody can collect.
+	if b.stopping {
+		b.reject(r, zws.ErrClosed)
 		return
 	}
 	if end || b.opts.Accept == nil || !b.openingRequest(hs, zws.ServerRole) {
@@ -186,7 +198,7 @@ func (b *Binding) respond(s *session) {
 // Manual owners supply the clock in Step. A callback can admit a client
 // after slot collection. Remember only the prefix searched by allocate.
 func (b *Binding) armOpening(s *session) {
-	if !b.mounted {
+	if b.parent == nil {
 		if s.phase == clientOpening {
 			b.opened = max(b.opened, s.slot+1)
 		}
@@ -198,7 +210,7 @@ func (b *Binding) armOpening(s *session) {
 func (b *Binding) publish(s *session) {
 	// Client headers can precede driver service. A server retry can cross
 	// the deadline during admission. Keep either ticket until collection.
-	if b.mounted && !s.deadline.IsZero() && !time.Now().Before(s.deadline) {
+	if b.parent != nil && !s.deadline.IsZero() && !time.Now().Before(s.deadline) {
 		b.fail(s, zws.ErrDeadline)
 		return
 	}

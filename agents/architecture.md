@@ -77,7 +77,11 @@ Each session reserves 1,024 bytes for negotiation. The client stores the `sec-we
 
 On `iox.ErrWouldBlock`, retain the endpoint and headers. When an opening finds all session slots busy, the next slot release triggers `Core.Wake` if configured. One wake can cover several requests and reserves no slot. Connect the parent’s `Wake` and relevant policy and lifecycle changes to the same [application driver](../urex/session_native_test.go). Use wake callbacks only to schedule work. Retry outside the callback on the owner after checking the endpoint, permission and deadline again.
 
-Input callbacks copy the unconsumed suffix into bounded storage and release the HTTP/2 borrow. The driver advances a read offset and compacts the remaining bytes only when needed to fit an arrival. Capacity exhaustion resets that stream.
+When the input queue is empty, the parser reads directly from the HTTP/2 callback. The binding copies only the unread suffix into a circular buffer before the borrow ends. Further arrivals follow the queued bytes in order. A suffix that exceeds the remaining capacity resets that stream.
+
+The driver passes both sides of a wrap to [`Conn.InputPair`](../engine_input.go) with one step budget. A wrap inside a payload chunk uses the core's existing scratch space. The guard and callback see the same chunk as they would in contiguous storage. The driver applies the stream end after the last byte.
+
+[`Binding.Session`](../urex/session.go) locates a callback's core through a fixed index built at startup. A single-slot binding checks its only core directly. A core can serve a later connection, so retain the generation-checked `Session` from `OnOpen` for future commands.
 
 Each driver step collects completed parent tickets before offering more commands. The driver tries at most one command per session per turn. Blocked responses and DATA writes go ahead of fresh offers in the next turn. A sender that queues another message in its completion callback can therefore yield the next command slot to a sibling waiting to send Close. Flow credit, policy and other HTTP/2 users still affect progress.
 
@@ -94,6 +98,10 @@ For a manually driven HTTP/2 core, call `Wrap` and drive `Binding.Step` on the o
 Schedule another turn immediately if `Ready` is true. For example, a successful response retry uses the session’s offer for this turn. A send queued by `OnOpen` needs the next turn. A reset can also complete a ticket after the driver has already checked it. Otherwise wait for a wake or the earliest nonzero `Deadline`. [Driver tests](../urex/driver_test.go)
 
 ### Drain and shutdown
+
+The WebSocket binding stops accepting work when its driver receives `Stop` or a manual owner calls `Step(now, true)`. Each application driver should stop issuing commands at its own notification. Session handles become stale before cleanup callbacks run. Return outstanding tickets and continue manual service until `Retired` is true.
+
+An HTTP/2 parent can outlive the binding. A late WebSocket CONNECT on that parent resets only its stream and reports `zws.ErrClosed` to `OnOpenError` without calling `Accept`. Ordinary HTTP requests still reach the parent handler.
 
 A draining parent returns `zh2.ErrDraining` for new openings even if all slots are occupied. A closed core still attached to the binding returns `zh2.ErrClosed`. When GOAWAY arrives, check whether the transport accepted the first HEADERS. An unsent CONNECT gets one `OnOpenError`. An admitted stream within the cutoff can still receive a response. Established siblings can continue. An opening error alone cannot justify repeating an action with side effects. [HTTP/2 request reliability](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.7)
 
