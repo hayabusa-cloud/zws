@@ -1,0 +1,93 @@
+name: Module consumer
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      module_version:
+        description: Published zws version to install
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  GOWORK: 'off'
+  GOTOOLCHAIN: local
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  install:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.x'
+          cache: false
+      - name: Install the exact version in an empty module and cache
+        env:
+          VERSION: ${{ github.event.release.tag_name || inputs.module_version }}
+        run: |
+          [[ $VERSION =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]
+          module=code.hybscloud.com/zws
+          export GOMODCACHE="$RUNNER_TEMP/zws-cache"
+          echo "GOMODCACHE=$GOMODCACHE" >> "$GITHUB_ENV"
+          mkdir "$RUNNER_TEMP/consumer"
+          cd "$RUNNER_TEMP/consumer"
+          go mod init example.org/consumer
+          # Keep the consumer usable by both the stock and pinned native compilers.
+          go mod edit -go=1.27
+          go get -t "$module@$VERSION" "$module/upgrade@$VERSION" "$module/urex@$VERSION"
+          test "$(go list -m -f '{{.Version}}' "$module")" = "$VERSION"
+          go mod verify
+          go test -mod=readonly -count=1 -v -run '^ExampleConn_Send$' "$module" | tee core.log
+          grep -q '^--- PASS: ExampleConn_Send ' core.log
+      - name: Set up the pinned native compiler
+        run: bash .github/setup-go.sh
+      - name: Build the installed transport tests
+        working-directory: ${{ runner.temp }}/consumer
+        run: |
+          mkdir "$RUNNER_TEMP/installed"
+          go test -mod=readonly -c -o "$RUNNER_TEMP/installed/" code.hybscloud.com/zws/{upgrade,urex}
+          cd "$RUNNER_TEMP/installed"
+          sha256sum upgrade.test urex.test > SHA256SUMS
+      - uses: actions/upload-artifact@v7
+        with:
+          name: zws-installed
+          path: ${{ runner.temp }}/installed/
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  native:
+    needs: install
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: zws-installed
+          path: ${{ runner.temp }}/installed
+      - name: Exercise both installed bindings on loopback
+        working-directory: ${{ runner.temp }}/installed
+        run: |
+          dpkg --compare-versions "$(uname -r)" ge 6.18
+          sha256sum --check --strict SHA256SUMS
+          chmod u+x upgrade.test urex.test
+          sudo -n prlimit --pid "$$" --memlock=unlimited:unlimited
+          run_test() {
+            "./$1.test" -test.timeout=120s -test.v -test.run "^$2$" | tee "$1.log"
+            grep -q "^--- PASS: $2 " "$1.log"
+            if grep -q -- '--- SKIP:' "$1.log"; then exit 1; fi
+          }
+          run_test upgrade TestColdOpeningAndReuse
+          run_test urex TestNativeBothRolesAndMandatoryLifecycle

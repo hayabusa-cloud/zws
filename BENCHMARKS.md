@@ -2,6 +2,8 @@
 
 Run from the module root with Go 1.27 or later. Keep the compiler, build flags, CPU placement, `GOMAXPROCS`, payload sizes and queue capacities fixed across comparisons. Use `GOWORK=off` to measure the versions in [go.mod](go.mod).
 
+The [Benchmarks workflow](.github/workflows/benchmarks.yml) runs with `GOMAXPROCS=1` on pushes to main, relevant pull requests and manual runs. Its job summary reports the mean of ten samples for each workload. Download `benchmark-measurements` for the samples, toolchains and host details.
+
 ## Portable core
 
 ```bash

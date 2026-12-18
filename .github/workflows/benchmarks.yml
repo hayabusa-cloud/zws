@@ -1,19 +1,38 @@
 name: Benchmarks
 
 on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    paths:
+      - '**/*.go'
+      - go.mod
+      - go.sum
+      - .github/setup-go.sh
+      - .github/workflows/benchmarks.yml
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: benchmarks-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   GOWORK: 'off'
   GOTOOLCHAIN: local
+  GOMAXPROCS: '1'
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
   measure:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
         with:
@@ -21,24 +40,48 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version: '1.27.x'
-      - name: Measure portable workloads
+      - name: Measure the portable core and HTTP/1.1 opening
         run: |
-          set -euo pipefail
-          go version
-          go env GOOS GOARCH
-          lscpu
-          go test -timeout 120s -run '^$' -bench . -benchmem -benchtime=200ms -count=10 . ./upgrade/internal/handshake | tee "$RUNNER_TEMP/bench.txt"
-      - name: Pinned native compiler
+          report="$RUNNER_TEMP/zws-benchmarks"
+          mkdir "$report"
+          echo "REPORT=$report" >> "$GITHUB_ENV"
+          { echo "$GITHUB_SHA"; uname -srmo; lscpu; go version; go list -mod=readonly -m all; } > "$report/environment.txt"
+          go test -mod=readonly -timeout 120s -run '^$' -bench . -benchmem -benchtime=200ms -count=10 . ./upgrade/internal/handshake | tee "$report/portable.txt"
+      - name: Set up the pinned native compiler
         run: bash .github/setup-go.sh
-      - name: Measure HTTP/2 session service
+      - name: Measure HTTP/2 service and complete session cycles
         run: |
-          set -euo pipefail
-          go version
-          go test -timeout 120s -run '^$' -bench '^Benchmark(Subprotocols|DeferredInput|RetainedInput|SessionLookup|SiblingBurst|OrdinaryHTTP2)$' -benchmem -benchtime=200ms -count=10 ./urex | tee "$RUNNER_TEMP/binding.txt"
+          go version >> "$REPORT/environment.txt"
+          go test -mod=readonly -timeout 300s -run '^$' -bench . -benchmem -benchtime=200ms -count=10 ./urex | tee "$REPORT/binding.txt"
+      - name: Summarize ten samples per workload
+        run: |
+          awk '
+            /^Benchmark/ && $2 ~ /^[0-9]+$/ {
+              name = $1
+              if (!seen[name]++) names[++n] = name
+              for (i = 4; i <= NF; i += 2) {
+                sum[name, $i] += $(i-1)
+                count[name, $i]++
+              }
+            }
+            END {
+              if (!n) exit 1
+              print "Means of ten samples with GOMAXPROCS=1. See the artifact for individual samples and build details.\n"
+              print "| Workload | ns/op | B/op | allocs/op |"
+              print "|---|---:|---:|---:|"
+              for (i = 1; i <= n; i++) {
+                name = names[i]
+                if (count[name, "ns/op"] != 10 || count[name, "B/op"] != 10 || count[name, "allocs/op"] != 10) {
+                  print "Incomplete samples for " name > "/dev/stderr"
+                  exit 1
+                }
+                printf "| `%s` | %.2f | %.2f | %.2f |\n", name, sum[name, "ns/op"]/10, sum[name, "B/op"]/10, sum[name, "allocs/op"]/10
+              }
+            }' "$REPORT/portable.txt" "$REPORT/binding.txt" > "$REPORT/summary.md"
+          cat "$REPORT/summary.md" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7
         with:
           name: benchmark-measurements
-          path: |
-            ${{ runner.temp }}/bench.txt
-            ${{ runner.temp }}/binding.txt
+          path: ${{ runner.temp }}/zws-benchmarks/
           if-no-files-found: error
+          retention-days: 14

@@ -10,72 +10,187 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   GOWORK: 'off'
   GOTOOLCHAIN: local
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
-  build:
+  portable:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        go-version: ['1.27.x', stable]
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: actions/setup-go@v7
         with:
-          go-version: '1.27.x'
-      - name: Portable core, opening grammar and fixtures
+          go-version: ${{ matrix.go-version }}
+      - name: Test the portable core, opening grammar and wire fixtures
         run: |
-          go test -timeout 120s -count=1 . ./internal/... ./upgrade/internal/handshake
-          go test -race -timeout 120s -count=1 . ./internal/... ./upgrade/internal/handshake
-          go test -timeout 120s -run '^$' -fuzz '^FuzzCoreInput$' -fuzztime=10s -parallel=2 .
-          go test -timeout 120s -run '^$' -fuzz '^FuzzOpening$' -fuzztime=10s -parallel=2 ./upgrade/internal/handshake
-          GOOS=windows GOARCH=amd64 go build . ./internal/offer ./upgrade/internal/handshake
-          GOOS=darwin GOARCH=arm64 go build . ./internal/offer ./upgrade/internal/handshake
-      - name: Pinned native compiler
-        run: bash .github/setup-go.sh
-      - name: Source checks and test executables
-        run: |
-          test -z "$(gofmt -l .)"
-          go mod tidy -diff
-          go vet ./...
-          go list -deps ./upgrade > "$RUNNER_TEMP/upgrade-deps"
-          if grep -E '^code\.hybscloud\.com/zh2(/|$)' "$RUNNER_TEMP/upgrade-deps"; then exit 1; fi
-          mkdir -p "$RUNNER_TEMP/zws-tests/normal" "$RUNNER_TEMP/zws-tests/race"
-          go test -c -o "$RUNNER_TEMP/zws-tests/normal/" ./...
-          go test -race -c -o "$RUNNER_TEMP/zws-tests/race/" ./...
-          for architecture in amd64 arm64 riscv64 loong64; do
-            GOOS=linux GOARCH="$architecture" CGO_ENABLED=0 go build ./...
-          done
           go version
-          go list -m all
+          packages=(. ./internal/... ./upgrade/internal/handshake)
+          go test -mod=readonly -timeout 120s -count=1 "${packages[@]}"
+          go test -mod=readonly -race -timeout 120s -count=1 "${packages[@]}"
+      - name: Exercise incremental input and build portable targets
+        if: matrix.go-version == '1.27.x'
+        run: |
+          go test -mod=readonly -timeout 120s -run '^$' -fuzz '^FuzzCoreInput$' -fuzztime=10s -parallel=2 .
+          go test -mod=readonly -timeout 120s -run '^$' -fuzz '^FuzzOpening$' -fuzztime=10s -parallel=2 ./upgrade/internal/handshake
+          GOOS=windows GOARCH=amd64 go build -mod=readonly . ./internal/offer ./upgrade/internal/handshake
+          GOOS=darwin GOARCH=arm64 go build -mod=readonly . ./internal/offer ./upgrade/internal/handshake
+
+  build:
+    name: build${{ matrix.suffix }}
+    strategy: &native
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            suffix: ''
+          - runner: ubuntu-26.04-arm
+            suffix: -arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Set up the pinned native compiler
+        run: bash .github/setup-go.sh
+      - name: Check source, module graph and supported Linux targets
+        if: runner.arch == 'X64'
+        run: |
+          files=$(gofmt -l .)
+          if [[ -n "$files" ]]; then printf '%s\n' "$files"; exit 1; fi
+          go mod tidy -diff
+          go mod verify
+          go vet -mod=readonly ./...
+          deps=$(go list -mod=readonly -deps .)
+          if grep -Eq '^code\.hybscloud\.com/(urex|uring|zh2)(/|$)' <<< "$deps"; then
+            echo 'The portable core imports a transport.' >&2
+            exit 1
+          fi
+          deps=$(go list -mod=readonly -deps ./upgrade)
+          if grep -Eq '^code\.hybscloud\.com/zh2(/|$)' <<< "$deps"; then
+            echo 'The HTTP/1.1 listener imports HTTP/2.' >&2
+            exit 1
+          fi
+          for arch in amd64 arm64 riscv64 loong64; do
+            echo "Building linux/$arch"
+            GOOS=linux GOARCH="$arch" CGO_ENABLED=0 go build -mod=readonly ./...
+          done
+      - name: Compile test binaries and record build inputs
+        run: |
+          bundle="$RUNNER_TEMP/zws-tests"
+          mkdir -p "$bundle"/{normal,race}
+          go test -mod=readonly -c -o "$bundle/normal/" ./...
+          go test -mod=readonly -race -c -o "$bundle/race/" ./...
+          if [[ "$RUNNER_ARCH" == X64 ]]; then
+            mkdir "$bundle/coverage"
+            go test -mod=readonly -covermode=atomic -c -o "$bundle/coverage/" ./...
+          fi
+          go version | tee "$bundle/compiler.txt"
+          go list -mod=readonly -m all > "$bundle/modules.txt"
+          echo "$GITHUB_SHA" > "$bundle/revision"
+          cd "$bundle"
+          sha256sum *.txt revision */*.test > SHA256SUMS
       - uses: actions/upload-artifact@v7
         with:
-          name: zws-test-executables
+          name: zws-tests-${{ runner.arch }}
           path: ${{ runner.temp }}/zws-tests/
           if-no-files-found: error
+          retention-days: 1
+          overwrite: true
 
   kernel:
+    name: kernel${{ matrix.suffix }}
     needs: build
-    runs-on: [self-hosted, linux, x64, urex-runtime]
-    timeout-minutes: 15
+    strategy: *native
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
     steps:
       - uses: actions/download-artifact@v8
         with:
-          name: zws-test-executables
+          name: zws-tests-${{ runner.arch }}
           path: ${{ runner.temp }}/zws-tests
-      - name: Real Linux normal and race tests
-        working-directory: ${{ runner.temp }}/zws-tests
-        shell: bash
+      - name: Verify the build and Linux host
+        working-directory: &bundle ${{ runner.temp }}/zws-tests
         run: |
-          set -euo pipefail
-          minimum=$(printf '%s\n' 6.18 "$(uname -r | cut -d- -f1)" | sort -V | head -1)
-          test "$minimum" = 6.18
-          uname -a
-          for binary in {normal,race}/{zws,offer,testalloc,handshake,urex,upgrade}.test; do
-            chmod u+x "$binary"
-            sha256sum "$binary"
-            "$binary" -test.timeout=120s -test.v | tee "$binary.log"
-            if grep -q -- '--- SKIP:' "$binary.log"; then exit 1; fi
+          sha256sum --check --strict SHA256SUMS
+          test "$(<revision)" = "$GITHUB_SHA"
+          cat compiler.txt modules.txt
+          uname -srmo
+          dpkg --compare-versions "$(uname -r)" ge 6.18
+          if [[ "$RUNNER_ARCH" == ARM64 ]]; then
+            grep -qw uscat /proc/cpuinfo || { echo 'FEAT_LSE2 is required.' >&2; exit 1; }
+          fi
+          chmod u+x */*.test
+      - name: Run all suites without skips
+        working-directory: *bundle
+        run: |
+          sudo -n prlimit --pid "$$" --memlock=unlimited:unlimited
+          reports="$RUNNER_TEMP/zws-results"
+          mkdir "$reports"
+          cp compiler.txt modules.txt revision SHA256SUMS "$reports/"
+          uname -srmo > "$reports/host.txt"
+          modes=(normal race)
+          if [[ "$RUNNER_ARCH" == X64 ]]; then modes+=(coverage); fi
+          for mode in "${modes[@]}"; do
+            for pkg in zws offer testalloc handshake urex upgrade; do
+              test -x "$mode/$pkg.test"
+            done
+            for binary in "$mode"/*.test; do
+              pkg=$(basename "$binary" .test)
+              log="$reports/$mode-$pkg.log"
+              args=(-test.timeout=120s -test.v)
+              if [[ "$mode" == coverage ]]; then args+=("-test.coverprofile=$reports/$pkg.out"); fi
+              "$binary" "${args[@]}" 2>&1 | tee "$log"
+              if grep -q -- '--- SKIP:' "$log"; then exit 1; fi
+              if [[ "$mode" == coverage ]]; then
+                grep -q '^code\.hybscloud\.com/zws/.*\.go:' "$reports/$pkg.out"
+                grep '^coverage:' "$log" | sed "s/^/- $pkg /" >> "$GITHUB_STEP_SUMMARY"
+              fi
+            done
           done
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: zws-results-${{ runner.arch }}
+          path: ${{ runner.temp }}/zws-results/
+          if-no-files-found: warn
+          retention-days: 14
+          overwrite: true
+
+  coverage:
+    needs: [portable, kernel]
+    if: github.event_name == 'push' && !github.event.repository.private
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: zws-results-X64
+          path: reports
+      - uses: codecov/codecov-action@v7
+        with:
+          use_oidc: true
+          files: reports/zws.out,reports/offer.out,reports/testalloc.out,reports/handshake.out,reports/urex.out,reports/upgrade.out
+          disable_search: true

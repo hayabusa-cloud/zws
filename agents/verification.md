@@ -34,6 +34,12 @@ go test -race -c -o "$out/race/" ./...
 
 Run every binary in both directories with `-test.timeout=120s -test.v` on Linux 6.18+ with `io_uring` enabled. For a separate test host, transfer only the executables. Check for failures and skipped cases. Record the compiler, kernel, module graph and source and binary identities. The [kernel job](../.github/workflows/ci.yml) lists the expected binaries. Check that `go list -deps ./upgrade` excludes `zh2` and its subpackages.
 
+## Release checks
+
+The [CI workflow](../.github/workflows/ci.yml) runs the native suites on Linux amd64 and arm64. It records coverage separately on amd64. Each results artifact includes the test logs, compiler, dependencies, revision and binary checksums.
+
+The [module consumer](../.github/workflows/consumer.yml) installs a published version in a clean Go module. It checks a partial write with the portable core and exercises both native bindings on loopback. To repeat the check, select **Run workflow** and enter the exact published version.
+
 ## Choose regression cases
 
 | Change | Expected observation |
