@@ -1,54 +1,57 @@
 # Verification
 
-Run from the repository root with Go 1.27+ for the portable core:
+Run commands from the repository root. Set `GOWORK=off` to check the versions in [go.mod](../go.mod). When changing a dependency, also test against its working tree.
 
-```bash
+## Portable core
+
+Use Go 1.27 or later. The [examples](../engine_example_test.go) check split input, partial writes and a ticket that outlives its connection.
+
+```sh
 go test -timeout 120s -count=1 . ./internal/... ./upgrade/internal/handshake
 go test -race -timeout 120s -count=1 . ./internal/... ./upgrade/internal/handshake
-go test -timeout 120s -run '^$' -fuzz '^FuzzCoreInput$' -fuzztime=10s -parallel=2 .
-go test -timeout 120s -run '^$' -fuzz '^FuzzOpening$' -fuzztime=10s -parallel=2 ./upgrade/internal/handshake
-GOOS=windows GOARCH=amd64 go build . ./internal/offer ./upgrade/internal/handshake
-GOOS=darwin GOARCH=arm64 go build . ./internal/offer ./upgrade/internal/handshake
 ```
 
-For native verification, use the [Go compiler with atomix intrinsics selected by CI](../.github/setup-go.sh). Run vet and compile the regular and race test binaries on the trusted build host.
+For wire changes, update the [frame vectors](../spec/vectors/frames.json) and run `go test -count=1 -run '^TestSharedFrame(Error)?Vectors$' .` and both native peer suites. Check exact encoded bytes and the expected errors. [CI](../.github/workflows/ci.yml) also checks incremental input, opening grammar and cross-platform builds.
 
-```bash
+## Native bindings
+
+Use the [compiler with atomix intrinsics selected by CI](../.github/setup-go.sh) for the Linux bindings. To check application exchanges without starting a listener, run the [edit example](architecture.md#application-exchanges) or this group.
+
+```sh
+go test -count=1 -run '^(TestSession|TestReceipt|TestEdit|TestRole|TestWithdraw|ExampleSession)' ./urex
+```
+
+For the full suite, build on the trusted host. The binaries embed the wire fixtures.
+
+```sh
 go vet ./...
 go mod tidy -diff
-mkdir -p /tmp/zws-tests/normal /tmp/zws-tests/race
-go test -c -o /tmp/zws-tests/normal/ ./...
-go test -race -c -o /tmp/zws-tests/race/ ./...
+out=$(mktemp -d)
+mkdir "$out/normal" "$out/race"
+go test -c -o "$out/normal/" ./...
+go test -race -c -o "$out/race/" ./...
 ```
 
-Copy only the executables to a real Linux 6.18+ host and run each with `-test.timeout=120s -test.v`. Native tests exercise inbound/outbound middleware, suppressed observers, reference wire peers, close/reset and provisioned allocations. Reject skipped required cases. Record compiler, source/binary identities, kernel and module graph with results. Local WSL compilation is not native runtime evidence.
+Run every binary in both directories with `-test.timeout=120s -test.v` on Linux 6.18+ with `io_uring` enabled. For a separate test host, transfer only the executables. Check for failures and skipped cases. Record the compiler, kernel, module graph and source and binary identities. The [kernel job](../.github/workflows/ci.yml) lists the expected binaries. Check that `go list -deps ./upgrade` excludes `zh2` and its subpackages.
 
-Run `go test -count=1 -run '^(TestSession|TestReceipt|TestEdit|TestRole|TestWithdraw|ExampleSession)' ./urex` for the controlled exchanges, partial DATA writes, cancellation and feed ordering. Run the complete native binaries for both middleware placements, simultaneous connections, grant changes and slot reuse. The callback and fixed role have first-use and steady-state allocation checks. Measure the typed reference separately.
+## Choose regression cases
 
-In the [driver cases](../urex/driver_test.go), `TestSessionAutomaticControlMask/retry` checks the first manual turn after entropy returns. `TestSessionEarlyInputEnd` checks that the negotiated name becomes unavailable before `OnClose`. `TestSessionEarlyInputEndKeepsWrite` checks that a prior write can complete without admitting a new send.
+| Change | Expected observation |
+|---|---|
+| [Command order](../engine_order_test.go) | Immediate slot reuse preserves send order. Cancellation leaves exposed output intact. |
+| [GOAWAY](../urex/goaway_test.go) | In `TestOpeningDuringPeerShutdown`, both `queued` and `peer-reset` report one `zws.ErrAbnormal`. Only the latter opens a session on the server. |
+| [HTTP/2 deadlines](../urex/deadline_test.go) | Late responses and retries fail once. A new stream can open. Check final DATA in each direction before, at and after the close deadline. |
+| [Manual service](../urex/driver_test.go) | `TestSessionAutomaticControlMask/retry` retries when entropy returns. `TestSessionResponseWake` and `TestSessionSiblingWake` cover a send queued after a visit. |
+| [Early input end](../urex/driver_test.go) | `TestSessionEarlyInputEnd` and `TestSessionEarlyInputEndKeepsWrite` revoke access before `OnClose` and preserve earlier writes. Also check buffered Close with small parser budgets. |
+| [Session reuse](../urex/session_retirement_test.go) | Held tickets delay reuse. Returning a slot wakes pending openings. Check both driver orders with [`TestNativeRoleReopen`](../urex/session_native_test.go). |
+| [Upgrade ownership](../upgrade/ownership_test.go) | `TestOpeningExpiresWithinTurn/publication` receives 101 without local `OnOpen`. `TestRetireSplitWrite` separates the write result from the connection cause at the same byte count. |
+| [Upgrade scheduling](../upgrade/scheduling_test.go) | Returned credit wakes blocked writers in order. Test [timeouts](../upgrade/deadline_test.go) after a callback starts closing. |
+| [Allocation cost](../BENCHMARKS.md) | Measure first use and reuse separately. Compare the typed role, fixed role and direct callbacks under equivalent work. |
 
-When changing service order, run `TestSessionResponseWake`, `TestSessionResponseCloseTimeout` and `TestSessionSiblingWake`. They check work queued by `OnOpen` during a retry and by callbacks on other sessions. Run `TestSessionSiblingAbort` and `TestSessionAbortWithHeldResult` when changing retirement. They check both callback orders, stream reset and reuse after ticket return. Include the buffered end cases when changing parser budgets.
+The server examples compile without starting a listener. For live exchanges, check [`TestNativeBothRolesAndMandatoryLifecycle`](../urex/native_test.go) and [`TestColdOpeningAndReuse`](../upgrade/native_test.go). Exercise middleware that consumes notifications, simultaneous connections, policy changes and shutdown with a held ticket.
 
-The core tests cover partial headers and payloads, read-only masking, text fragmentation, malformed input, assembly, partial writes, stale capabilities and retirement. The [command tests](../engine_order_test.go) exercise immediate ticket reuse inside a callback, cancellation with an exposed frame and the largest queue. `TestCoreProvisionedAllocations` counts allocations on first use and across the next 100 exchanges separately. See the [benchmark instructions](../BENCHMARKS.md) for workload comparisons.
+For a one-slot reconnect after retirement, return the ticket and poll until `Policy.Stats().Residents` reaches zero. For immediate reconnect, also inspect the policy rejection count.
 
-When changing write completion, run [ExampleTicket_Observe](../engine_example_test.go) for the callback order and [TestRetireSplitWrite](../upgrade/ownership_test.go) on the native listener. The peer receives the same frame prefix in both test cases. Check the accepted write, the queued command and the connection cause separately.
+## Browser checks
 
-For opening changes, run `TestSessionReopen`, `TestNativeRoleReopen`, `TestOpeningWakeAfterWithdrawal` and `TestOpeningEndsBeforeResponse`. These cover a ticket held across closure, both application driver orders, simultaneous withdrawals and a peer ending its stream before the server can send its response.
-
-For [GOAWAY](../urex/goaway_test.go), compare the `queued` and `peer-reset` cases in `TestOpeningDuringPeerShutdown`. The client reports `zws.ErrAbnormal` once in both cases. The server opens the new tunnel only in `peer-reset`.
-
-The [HTTP/2 deadline tests](../urex/deadline_test.go) pause response delivery and a server retry on the owner. Check that each late opening fails once and the next stream can open. In the [Upgrade test](../upgrade/ownership_test.go) `TestOpeningExpiresWithinTurn/publication`, the peer receives 101 but the server reports `zws.ErrDeadline` and skips `OnOpen`.
-
-For a manual HTTP/2 close, test both directions of the final DATA frame just before, at and after the deadline. Check that a Close request gets the full default interval when issued by an earlier driver or by an [Upgrade callback](../upgrade/deadline_test.go). Delay the WebSocket driver after both TCP directions end and verify that a late close reports `zws.ErrDeadline`.
-
-In a one-slot reconnect test, return the completed application ticket and keep polling until `Policy.Stats().Residents` reaches zero. To test immediate reconnects separately, check the policy rejection count as well as `OnOpenError`.
-
-The portable suite embeds the [frame vectors](../spec/vectors/frames.json). To run the wire cases alone, use the following command from the repository root.
-
-```bash
-go test -count=1 -run '^TestSharedFrame(Error)?Vectors$' .
-```
-
-Check the [HTTP/2 peers](../urex/native_test.go) and the [direct listener](../upgrade/native_test.go) independently. The [ownership tests](../upgrade/ownership_test.go) cover policy loss, expiry during callbacks, refusal and shutdown with a held ticket. The [scheduling tests](../upgrade/scheduling_test.go) cover shared record capacity, writer order and withdrawal. Check that `go list -deps ./upgrade` excludes zh2.
-
-For browser testing, route both protocols from one TLS address to separate listeners. Load the launch page from a different origin in a fresh profile. Open a WebSocket before any HTTP request to the target and reconnect after a clean close. Then make an ordinary HTTP/2 request to the target and open another WebSocket. Record the negotiated protocol and stream identity. Verify the selected subprotocol, both payload directions and the close result for each connection. Browser reuse depends on the client and its connection pool.
+Route one TLS address to the two cleartext listeners. From a different origin in a fresh profile, open a WebSocket before any HTTP request to the target, then reconnect after clean closure. Make an ordinary HTTP/2 request to the target and open another WebSocket. Record the actual protocol and stream identity each time. Check the selected subprotocol, both payload directions and the close result. Browser connection reuse varies.

@@ -1,67 +1,74 @@
 # Implementation and migration
 
-The Go module lives at the repository root. The portable package implements WebSocket framing and connection state. The Linux bindings support HTTP/2 tunnels and dedicated HTTP/1.1 Upgrade connections. [Package documentation](../doc.go)
+[Caller guide](INDEX.md) · [Contributor guide](AGENTS.md) · [Verification](verification.md)
 
 ## Portable core
 
 | Responsibility | Source |
 |---|---|
-| Provision a connection, select its role, close it and reuse its storage | [engine.go](../engine.go), [role.go](../role.go) |
-| Read immutable input, validate UTF-8, deliver chunks or assemble a complete message | [engine_input.go](../engine_input.go) |
-| Admit Send and Ping, order control frames, expose immutable output and apply write feedback | [engine_output.go](../engine_output.go) |
-| Track an accepted send, report its byte counts and reclaim its slot when the caller returns the ticket | [engine_ticket.go](../engine_ticket.go) |
-| Work with frame headers, masks, close payloads, opcodes and protocol errors | [frame.go](../frame.go), [mask.go](../mask.go), [close.go](../close.go), [const.go](../const.go), [error.go](../error.go) |
-| Use the synchronous adapter, its handlers, message reassembly and receive buffer | [conn.go](../conn.go), [handler.go](../handler.go), [message.go](../message.go), [recvbuf.go](../recvbuf.go), [defaults.go](../defaults.go) |
+| Storage, role, deadlines and reuse | [engine.go](../engine.go), [role.go](../role.go) |
+| Incremental input, UTF-8 and message delivery | [engine_input.go](../engine_input.go) |
+| Command queue, controls, output and partial writes | [engine_output.go](../engine_output.go) |
+| Byte counts, completion and slot return | [engine_ticket.go](../engine_ticket.go) |
+| Wire format, masking, close codes and errors | [frame.go](../frame.go), [mask.go](../mask.go), [close.go](../close.go), [const.go](../const.go), [error.go](../error.go) |
 
-Application frames wait in admission order. Each occupied command slot can link to the next waiting frame. Exposing a frame removes it from that queue. The output cursor then owns its progress through partial writes, and the slot remains occupied until the caller returns the completed ticket. A newly admitted frame goes to the back even when it reuses a lower slot. See the [queue tests](../engine_order_test.go).
+Validate the [frame rules](protocol.md#frames-and-controls) before delivery. Restart the mask offset on each frame and carry UTF-8 state across fragments. Unmask read-only input into bounded scratch storage. Clip callback slices to their length, including the send guard’s payload.
 
-Within one connection generation, successful admissions minus successful ticket returns equals the number of occupied slots. `Retired` compares those totals in constant time and separately checks close notification and output release. `Reuse` resets both totals together.
+Expose application frames in admission order, even after immediate reuse of a lower slot. Close and automatic Pong use reserved storage and can take priority between frames. Cancel unexposed commands in slot order. An abort inside a cancellation callback fixes the cause immediately. Finish the cancellation pass before `OnClose`. [Queue tests](../engine_order_test.go)
+
+Within one generation, admissions minus successful ticket returns equals the occupied slot count. `Retired` also requires close notification and output release. `Reuse` resets both counts together.
 
 ### Synchronous adapter
 
-Use [`WsConn`](../conn.go) when the writer can consume or copy a complete frame before `WriteFunc` returns. The writer may return `iox.ErrWouldBlock` only if it accepted no bytes. If an automatic Pong would block, call `FeedData(nil)` when the writer is ready. The adapter keeps the Ping and any following frames buffered.
+Use [`WsConn`](../conn.go) with a [handler](../handler.go) and a `WriteFunc` that consumes or copies the whole frame before returning. The encoded slice has no spare capacity. Return `iox.ErrWouldBlock` only if the writer accepted zero bytes. Client mode only receives. For incremental writes or client sends, use [`Conn`](constraints.md).
 
-In client mode, `WsConn` can only receive. Use [`Conn`](../engine.go) for incremental input and output in either role.
-
-If a batch exceeds the space left in the receive buffer, `WsConn.FeedData` returns `ErrBufferFull` before accepting any of it. The buffered prefix stays intact. If each frame fits, split the batch at a frame boundary and retry. Once parsing starts, reassembly or the writer can also return `ErrBufferFull` after earlier messages have been delivered. Replaying the whole batch could deliver them twice.
+| Event | What to do |
+|---|---|
+| The automatic Pong would block | The Ping and subsequent frames stay buffered. Call `FeedData(nil)` when the writer is ready. |
+| The batch exceeds the remaining [receive space](../recvbuf.go) | `FeedData` refuses the entire batch with `ErrBufferFull`. If each frame fits, split at a frame boundary and retry. |
+| [Reassembly](../message.go) or the writer reports `ErrBufferFull` during processing | Earlier messages may already have been delivered. Replaying the batch can duplicate them. |
+| `HandleClose` runs | Follow the [synchronous close rules](protocol.md#closing). |
 
 ## Linux binding
 
-For HTTP/2, attach `zws/urex` to the existing HTTP/2 owner.
+Both adapters use `urex` on Linux 6.18+ with `io_uring`. The root package can be imported independently. The [module manifest](../go.mod) selects dependencies for both adapters.
 
-| Responsibility | Source |
+| HTTP/2 responsibility | Source |
 |---|---|
-| Assemble middleware, connect HTTP/2 callbacks, forward ordinary HTTP streams and handle parent closure | [urex/binding.go](../urex/binding.go) |
-| Open a client tunnel, validate opening fields, select a subprotocol and publish a session on either role | [urex/opening.go](../urex/opening.go) |
-| Match sessions to stream generations, reuse session slots and revoke failed sessions | [urex/session.go](../urex/session.go) |
-| Service buffered input, opening and close deadlines, output tickets and retirement | [urex/driver.go](../urex/driver.go) |
+| Mount the binding, delegate ordinary streams and handle parent closure | [urex/binding.go](../urex/binding.go) |
+| Validate CONNECT, select the subprotocol and call `OnOpen` | [urex/opening.go](../urex/opening.go) |
+| Track sessions, occupied slots and parent identities | [urex/session.go](../urex/session.go), [slots.go](../urex/slots.go), [routes.go](../urex/routes.go) |
+| Schedule work, apply deadlines and return parent tickets | [urex/driver.go](../urex/driver.go) |
 
-A slot is free, waiting for a client response, waiting to admit the server response, or published. The server retries the stored response without calling `Accept` again. A published slot keeps its identity through cleanup. Return the opening ticket on completion. For DATA, wait for both completion and release, apply the reported byte count once, then return the ticket. Reuse requires both returns and a retired core.
+### HTTP/2 service order
 
-The driver keeps one slot index per session in a fixed buffer when two or more sessions are configured. Each turn starts with the refused offers from the previous turn, then adds the other occupied slots. Compact the next set of refusals in place, preserving their order. A successful command leaves the queue even if its callback has more work.
+- Parse borrowed DATA directly when no input is pending. Copy only the unread suffix into the ring. `InputPair` preserves one parser budget and the same guard and callback boundaries across a wrap. Process buffered Close before applying `END_STREAM`.
+- Collect completed parent tickets in slot order. Try at most one parent command per session per turn, with previously refused offers first in their original order. With multiple sessions the driver compacts the waiting list in place.
+- In [manual service](architecture.md#manual-service), request another turn when a ticket completes after its check or work arrives after the session’s visit. Mark a successful opening retry before `OnOpen` can enqueue a send.
+- Check the core phase before requesting output. A live client’s mask provider can itself return `ErrClosed`. Propagate that failure. On `iox.ErrWouldBlock`, retain the control and wake the mounted driver or manual scheduler when entropy returns.
 
-The manual driver collects parent tickets in slot order and visits sessions in offer order. A cursor tracks ticket checks. A visit mark tracks each session's turn to send. Request another turn when a ticket completes after its check or a callback wakes a session that has already had its turn. A successful response retry uses that turn, so set the mark before calling `OnOpen`.
+### HTTP/2 completion
 
-Check the core phase before requesting output. A live client can receive `ErrClosed` from its mask provider while preparing an automatic Pong or Close. Forward that failure to the session. For `ErrWouldBlock`, keep the control pending. When entropy returns, call `Binding.Wake` on the mounted owner or schedule [a manual step](architecture.md#manual-service).
+`Wrap` caps `WriteBytes` at the parent’s command capacity. Split an output into the fewest commands, aligning to DATA boundaries when possible without adding a command. Limited flow credit can split it further. A DATA frame can span multiple transport records.
+
+Return the opening ticket on completion. For DATA, wait for completion and release, apply the reported count once, then return the parent ticket. Recheck the close deadline before either the final DATA result or peer EOF completes the handshake. If the parent closes cleanly, finish any ordered input and final write still held by a closing child.
+
+A callback can abort a sibling. Recheck its state and reset the original failed stream while its identity is available. Reuse the session slot only after both parent tickets are back and the core has retired. An ordinary HTTP body loan can remain readable across stream slot reuse until its owner returns it.
 
 ## Direct server
 
-| Responsibility | Source |
+| HTTP/1.1 responsibility | Source |
 |---|---|
-| Configure the native wire provider, reserve connection slots and revoke access at disconnect | [upgrade/binding.go](../upgrade/binding.go) |
-| Validate the request, prepare the handshake and retain the selected subprotocol | [opening.go](../upgrade/internal/handshake/opening.go), [syntax.go](../upgrade/internal/handshake/syntax.go) |
-| Check token and extension syntax in both native adapters | [internal/offer](../internal/offer/syntax.go) |
-| Drive the opening, WebSocket frames, half-close and resource returns | [upgrade/driver.go](../upgrade/driver.go) |
-| Bind commands and borrows to the original endpoint | [upgrade/session.go](../upgrade/session.go) |
+| Mount the byte stream, reserve slots and revoke handles at disconnect | [upgrade/binding.go](../upgrade/binding.go) |
+| Read one bounded request and prepare the response | [opening.go](../upgrade/internal/handshake/opening.go), [syntax.go](../upgrade/internal/handshake/syntax.go) |
+| Validate shared subprotocol and extension syntax | [internal/offer](../internal/offer/syntax.go) |
+| Service frames, half-close and release resources | [upgrade/driver.go](../upgrade/driver.go) |
+| Bind commands to the original endpoint | [upgrade/session.go](../upgrade/session.go) |
+
+Keep the original endpoint and opening deadline through retries. A retained loan prevents another receive. Feed any suffix after a successful opening and return the loan once consumed or abandoned. Service waiting writers before fresh offers. A returned loan or receipt can supply credit to an earlier waiter.
+
+Write one record at a time, up to 8 KiB. Collect its result and release before advancing the frame. On disconnect, preserve a failed record’s error. A successful record can still leave a suffix, so complete the unfinished frame with the stop cause. Check the clock again when both TCP directions end. Reaching the deadline yields `zws.ErrDeadline` even if the transport finished earlier.
 
 ## Migration
 
-If you used `zws.Server.Middleware` during development, follow the [HTTP/2 server example](../urex/example_test.go). It imports `code.hybscloud.com/zws/urex` as `wsurex` and `code.hybscloud.com/zh2/urex` as `h2urex`.
-
-Create `ws` with `wsurex.New`, supplying your callbacks and capacity limits in `wsurex.Options`. Call `ws.Wrap` before constructing the HTTP/2 binding and pass the wrapped options in the `Core` field of `h2urex.Options`. [Mount `ws.Middleware(h2)` once](architecture.md#http2-extended-connect). It already includes the HTTP/2 middleware.
-
-## Dependencies and fixtures
-
-Portable callers can import `code.hybscloud.com/zws` independently. `zws/urex` imports `zh2` and `urex` directly. The `zws/upgrade` import graph excludes `zh2`. A standalone build needs the adapter dependencies to resolve through the consumer’s module proxy. Local checkouts can supply these dependencies during development. [Module manifest](../go.mod)
-
-The [Go tests](../vectors_test.go) embed the [frame vectors](../spec/vectors/frames.json). Each valid frame must decode to the expected fields and encode to the exact original bytes. Each error case must produce the documented outcome.
+If you used `zws.Server.Middleware` during development, switch to [`wsurex.Binding`](../urex/example_test.go). Pass the options from `ws.Wrap` as `h2urex.Options.Core` and [mount the composed middleware once](architecture.md#http2-extended-connect).

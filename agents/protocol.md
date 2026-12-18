@@ -1,27 +1,31 @@
-# Protocol
+# WebSocket protocol
 
-Both adapters use [RFC 6455](https://www.rfc-editor.org/rfc/rfc6455.html) framing and message rules. The server supports an [HTTP/1.1 opening](../spec/protocol.md#http11-upgrade) or [HTTP/2 Extended CONNECT](https://www.rfc-editor.org/rfc/rfc8441.html).
+## Opening
 
-Client frames are masked, server frames unmasked. Reserved bits/opcodes, nonminimal lengths, fragmented or oversized controls and invalid UTF-8 are rejected. Fragmentation may interleave Ping/Pong/Close. A text message's final chunk is published only after UTF-8 validation; earlier streaming chunks remain provisional.
+Both server bindings validate the opening before calling `Accept`. Check the route, Origin and credentials required by your service. Treat request fields as read-only borrows for this call. Return one offered subprotocol, matching case exactly, or the empty string. A missing `Accept` or a returned error refuses the opening. Do not issue commands or reenter the owner from `Accept`.
 
-The direct server checks GET, Host, the connection upgrade, version 13 and a 16-byte nonce. It declines extensions and authorizes an optional subprotocol. A refused reply closes the connection. A successful reply hands any retained input suffix to the same server core used by HTTP/2.
+| Transport | Request | Success |
+|---|---|---|
+| [HTTP/1.1 Upgrade](../spec/protocol.md#http11-upgrade) | One GET with Host, Upgrade, Connection, version 13 and a key encoding 16 bytes. The server accepts up to 64 distinct subprotocol offers. | The local 101 write succeeds and the transport releases its buffer. The driver then processes any bytes following the headers. |
+| [HTTP/2 Extended CONNECT](https://www.rfc-editor.org/rfc/rfc8441.html#section-5) | CONNECT with `:protocol` set to `websocket`, an HTTP or HTTPS target and version 13. Omit `Sec-WebSocket-Key` and `Sec-WebSocket-Accept`. | The server queues 200 before tunnel DATA. The client validates a final 2xx response without `END_STREAM`. An informational response leaves the opening pending. |
 
-The HTTP/2 adapter validates the HTTP or HTTPS target, version 13 and the subprotocol selection. It rejects malformed extension offers and declines valid offers. Client `Open` accepts no extension fields. Server `Accept` decides the route, Origin and authentication policy. Extended CONNECT omits `Sec-WebSocket-Key` and `Sec-WebSocket-Accept`.
+Both bindings decline extensions. The HTTP/2 client cannot offer them. A selected subprotocol must fit in 1,024 bytes. The HTTP/2 client also limits its combined offer to 1,024 bytes, counting one comma between field values. The server can accept a larger list within its header budget. Send distinct names without empty elements. The HTTP/2 server ignores empty list elements but requires at least one name when the field is present. [RFC 6455 §4.3](https://www.rfc-editor.org/rfc/rfc6455.html#section-4.3) · [RFC 9110 §5.6.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-5.6.1)
 
-For HTTP/2, the client must validate a successful response without `END_STREAM`. The server must queue the successful response ahead of DATA. For HTTP/1.1 Upgrade, the server must observe a successful 101 write and release of the response buffer.
+Wait for [`OnOpen`](architecture.md#service-and-retirement) before using the session. Both mounted drivers check the active opening deadline before handoff. A late success yields `zws.ErrDeadline` through `OnOpenError`. In [manual service](architecture.md#manual-service), apply due deadlines before delivering headers.
 
-Wait for `OnOpen` before using the session. Both mounted bindings check any active opening deadline immediately before calling it. If the deadline has arrived, `OnOpenError` reports `zws.ErrDeadline`. In [manual HTTP/2 service](architecture.md#manual-service), when a deadline is due, call `Step` before delivering more headers.
+## Frames and controls
 
-On both transports, `Session.Subprotocol()` returns a read-only slice while the session is live. It returns `nil` if no protocol was selected or the handle is stale. Early EOF can invalidate the handle before `OnClose`. Copy the name in `OnOpen` if you need it during cleanup.
+The [wire specification](../spec/protocol.md) covers masking, minimal lengths, fragmentation and UTF-8. Clients mask every frame. Servers send unmasked frames. The core rejects reserved bits and opcodes. Control frames can interrupt a fragmented message, must fit in 125 payload bytes and cannot be fragmented.
 
-If HTTP/2 response admission returns `iox.ErrWouldBlock`, including a wrapped error, the server keeps the selection and retries the same opening when service resumes. Its original deadline still applies. An informational response such as `103 Early Hints` leaves the client waiting for the final response.
+A Pong echoes its Ping payload. A newer Ping can replace a pending automatic Pong until the binding exposes it for output. A Ping ticket reports the local write. Use `OnPong` for the peer response. [RFC 6455 §5.5](https://www.rfc-editor.org/rfc/rfc6455.html#section-5.5)
 
-Pong echoes Ping payload. Local Close still permits Pong replies while awaiting peer Close. Peer Close retires an unsent automatic Pong. Already exposed bytes finish before tunnel EOF. Between peer Close and remote EOF, the receiver still delivers an in-flight Pong and consumes a Ping without queuing a reply. Peer Close ends inbound application data. Close payload is empty or a permitted code plus UTF-8 reason, at most 125 bytes. No-status 1005 constructs an empty payload but never appears on the wire; 1006 and 1015 are also prohibited wire codes. The peer's close does not prove local output completion or tunnel EOF.
+## Closing
 
-RST and early EOF are abnormal closure. Close deadline expiry resets only the H2 stream. Neither binding negotiates DEFLATE or opens an HTTP/3 stream.
+Use `CloseNoStatus` with an empty reason for an empty Close payload. Otherwise supply a permitted code and a valid UTF-8 reason of at most 123 bytes. Codes 1005, 1006 and 1015 never appear on the wire.
 
-When peer Close initiates shutdown, the endpoint commits the response and calls `OnPeerClose` in Closing before it cancels queued commands. The callback can inspect the peer's code and reason or abort with a local cause. An exposed frame keeps its bytes until the lower writer finishes and can complete after `OnClose`.
+- Local Close cancels queued, unexposed sends and Pings. Finish the exposed frame. Keep answering Pings until peer Close.
+- When the peer initiates closing, the core queues the reply and calls `OnPeerClose` while Closing, before canceling queued commands. The callback can inspect the reason or abort with a local cause.
+- Peer Close ends inbound application data and discards an unexposed automatic Pong. Until remote EOF, the core can still deliver an in-flight Pong and consumes Ping without replying.
+- A clean close requires local Close completion, peer Close and ordered EOF in both directions. The local EOF may need an [empty output](constraints.md#write-output). Early EOF or reset can end a session abnormally.
 
-The synchronous `WsConn` adapter calls `HandleClose` once, with the first valid peer Close's status and reason. Further input bytes return `ErrClosed`, including bytes in the same batch. A server may reply in `HandleClose` or after it returns. If the writer refuses the reply, the session stays in `Closing` and the caller can retry. A successful reply completes the WebSocket handshake and sets `Phase` to `WsPhaseClosed`. The caller owns transport shutdown. [RFC 6455 §5.5.1](https://www.rfc-editor.org/rfc/rfc6455.html#section-5.5.1) · [§7.1.5](https://www.rfc-editor.org/rfc/rfc6455.html#section-7.1.5)
-
-If the synchronous writer accepts none of an automatic Pong and returns `iox.ErrWouldBlock`, the server keeps the Ping and any later buffered frames. Call `FeedData(nil)` when the writer becomes ready. The server retries the same echo, then continues with the next frame. [RFC 6455 §5.5.2–3](https://www.rfc-editor.org/rfc/rfc6455.html#section-5.5.2)
+The [synchronous adapter](implementation.md#synchronous-adapter) reports the first valid peer Close once through `HandleClose`. Any later bytes yield `ErrClosed`, even in the same batch. A server can reply inside the callback or later. A refused reply leaves the adapter in Closing for retry. After a successful reply, the caller owns transport shutdown.

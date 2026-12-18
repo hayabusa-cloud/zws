@@ -1,28 +1,30 @@
 # zws guide
 
+## Choose a transport
+
+| Starting point | Use | Example |
+|---|---|---|
+| Existing HTTP/2 service or client | [Extended CONNECT](architecture.md#http2-extended-connect) on one stream alongside ordinary HTTP traffic | [Echo server](../urex/example_test.go) · [Open a tunnel](../README.md#open-an-http2-tunnel-to-another-service) |
+| Incoming HTTP/1.1 WebSocket requests | [Upgrade](architecture.md#http11-upgrade) on a dedicated listener | [Upgrade server](../upgrade/example_test.go) |
+| Established ordered byte stream | [`zws.Conn`](constraints.md) with explicit input, output and EOF | [Split input and partial writes](../engine_example_test.go) |
+| Synchronous frame writer | [`WsConn` and `WriteFunc`](implementation.md#synchronous-adapter) | [Writer and receive tests](../conn_test.go) |
+
+For `wss://`, terminate TLS upstream and route HTTP/2 and HTTP/1.1 to separate cleartext listeners. Neither binding negotiates compression or handles HTTP/3.
+
 ## Build a service
 
-| Task | Read |
+| Decision | Guide |
 |---|---|
-| Choose a listener | [Supported profiles](notes/current-state.md), [opening and session lifetimes](architecture.md) |
-| Mount HTTP/2 tunnels on an existing owner | [Extended CONNECT](architecture.md#http2-extended-connect), [example](../urex/example_test.go) |
-| Accept HTTP/1.1 WebSocket Upgrade | [Dedicated listener](architecture.md#http11-upgrade), [example](../upgrade/example_test.go) |
-| Understand contracts and lifetimes | [Constraints](constraints.md), [protocol](protocol.md) |
-| Follow a send through connection close | [Send tickets](architecture.md#send-tickets), [runnable example](../engine_example_test.go) |
-| Drive HTTP/2 without the mounted runtime | [Manual service](architecture.md#manual-service), [driver tests](../urex/driver_test.go) |
-| Handle a pending CONNECT during GOAWAY | [Opening outcomes and retries](architecture.md#drain-and-shutdown) |
-| Match a reply and return the send ticket | [Application exchanges](architecture.md#application-exchanges), [typed edit](../urex/example_session_test.go), [both event orders](../urex/session_exchange_test.go) |
-| Migrate an earlier server | [Migration](implementation.md#migration) |
+| Receive complete messages or stream chunks | [Size buffers and choose callbacks](constraints.md#receive-messages) |
+| Authorize an opening and select a subprotocol | [Opening rules](protocol.md#opening) |
+| Keep a session across callbacks | [Session lifetime](architecture.md#service-and-retirement) |
+| Retry a send or return a ticket | [Admission and completion](architecture.md#send-tickets) |
+| Match a peer reply before or after the write completes | [Two edits on one session](architecture.md#application-exchanges) |
+| Drive HTTP/2 without mounted middleware | [Schedule the next turn](architecture.md#manual-service) |
+| Handle GOAWAY with a pending CONNECT | [Drain and shutdown](architecture.md#drain-and-shutdown) |
+| Finish a close handshake | [Close and EOF](protocol.md#closing) |
+| Replace an earlier development server | [Migration](implementation.md#migration) |
 
 ## Contribute
 
-| Task | Read |
-|---|---|
-| Change the portable core | [Portable source map](implementation.md#portable-core), [code rules](code-rules.md) |
-| Change CONNECT negotiation, session routing or driver service | [Binding source map](implementation.md#linux-binding) |
-| Change Upgrade negotiation | [Direct server](implementation.md#direct-server), [request grammar](../upgrade/internal/handshake/opening.go) |
-| Check frame encoding, decoding and errors | [Wire specification and fixtures](../spec/README.md), [Go vector tests](../vectors_test.go) |
-| Verify behavior, runtime execution or cost | [Verification](verification.md), [benchmarks](../BENCHMARKS.md) |
-| Maintain the package | [Instructions](instructions.md), [workflow](workflow.md) |
-
-[Entrypoint](AGENTS.md) · [Notes](notes/INDEX.md) · [README](../README.md)
+[Contributor guide](AGENTS.md) · [Source map](implementation.md) · [Wire specification](../spec/README.md) · [Verification](verification.md) · [Benchmarks](../BENCHMARKS.md)

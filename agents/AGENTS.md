@@ -1,15 +1,20 @@
-# Using zws
+# Working on zws
 
-Start with the [caller guide](INDEX.md). Choose the opening protocol, keep the session from `OnOpen` and [return each completed ticket](architecture.md#send-tickets) once.
+For application code, start with the [caller guide](INDEX.md). For package changes, find the affected layer in the [source map](implementation.md) and check its contract below.
 
-## Contributing
+## Keep ownership local
 
-Read the [source map](implementation.md), [code rules](code-rules.md) and [verification steps](verification.md) for the affected layer.
+- The portable core owns framing, message validation, command order and close state. Keep socket I/O, HTTP parsing, TLS and application policy outside it.
+- `zws/urex` uses one HTTP/2 owner for both tunnel roles. Wrap once, preserve unrelated HTTP callbacks, and return only the binding’s own parent tickets. Match streams by generation.
+- `zws/upgrade` owns one opening per endpoint. Preserve the authorization decision and deadline across blocked writes. Account for input loans, transport receipts and application tickets separately.
+- Share offer syntax through `internal/offer`. Keep the Upgrade import graph independent of `zh2`.
 
-The portable Go core owns WebSocket bytes and session state. On Linux, `zws/urex` attaches to a zh2 binding for HTTP/2 Extended CONNECT. `zws/upgrade` handles HTTP/1.1 WebSocket openings on a dedicated urex byte stream. The two adapters share field syntax and the established WebSocket core. Keep native I/O and retirement with urex.
+## Preserve progress and lifetime
 
-Serialize endpoint calls, preserve borrowed/owned lifetimes and distinguish admission, local completion and release. Keep execution storage bounded and provision it before activation. Validate untrusted wire input at its owning layer. No hidden waits, locks or goroutines.
+Provision bounded storage before activation. Keep hot paths free of heap allocations, capacity growth, locks, waits and background goroutines. Measure first use and reuse separately.
 
-Keep both HTTP/2 roles on the same owner. An outbound tunnel uses the same admission, completion and retirement rules as an inbound tunnel. Keep application decisions in the calling service.
+Serialize execution. Respect the [callback rules](constraints.md#callbacks) and [exact byte counts](constraints.md#write-output). Keep exposed output immutable until the transport releases it. Finish cleanup in the driver and finalizer even when middleware consumes ordinary events.
 
-Public performance documents provide reproducible commands. Report wire conformance, allocation measurements and runtime checks separately.
+## Check changes
+
+Add a black-box regression that exercises the public call, its result and the next legal action. Update examples and [wire fixtures](../spec/README.md) when their contracts change. Run the affected [checks](verification.md) and keep protocol, runtime and [cost measurements](../BENCHMARKS.md) separate. Publish reproducible measurement instructions and describe user-visible changes in release notes.
