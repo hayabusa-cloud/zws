@@ -11,7 +11,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -192,5 +192,6 @@ jobs:
       - uses: codecov/codecov-action@v7
         with:
           use_oidc: true
+          fail_ci_if_error: true
           files: reports/zws.out,reports/offer.out,reports/testalloc.out,reports/handshake.out,reports/urex.out,reports/upgrade.out
           disable_search: true
