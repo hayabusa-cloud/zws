@@ -42,7 +42,7 @@ The driver keeps one slot index per session in a fixed buffer when two or more s
 
 The manual driver collects parent tickets in slot order and visits sessions in offer order. A cursor tracks ticket checks. A visit mark tracks each session's turn to send. Request another turn when a ticket completes after its check or a callback wakes a session that has already had its turn. A successful response retry uses that turn, so set the mark before calling `OnOpen`.
 
-Check the core phase before requesting output. A live client can receive `ErrClosed` from its mask provider while preparing an automatic Pong or Close. Forward that failure to the session. For `ErrWouldBlock`, keep the control pending until the provider wakes the owner.
+Check the core phase before requesting output. A live client can receive `ErrClosed` from its mask provider while preparing an automatic Pong or Close. Forward that failure to the session. For `ErrWouldBlock`, keep the control pending. When entropy returns, call `Binding.Wake` on the mounted owner or schedule [a manual step](architecture.md#manual-service).
 
 ## Direct server
 

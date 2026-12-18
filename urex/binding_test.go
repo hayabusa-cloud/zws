@@ -1050,10 +1050,12 @@ func TestBindingWrappedInput(t *testing.T) {
 	for capacity := 11; capacity <= 27; capacity++ {
 		t.Run(strconv.Itoa(capacity), func(t *testing.T) {
 			var stream zh2.StreamRef
+			var server wsurex.Session
+			onOpen := func(s wsurex.Session) { server = s }
 			var got []string
 			var closed bool
 			p := newPair(t, wsurex.Options{Sessions: 1, OnOpen: func(s wsurex.Session) { stream = s.Stream() }},
-				wsurex.Options{Sessions: 1, Accept: accept, Quantum: 1, InputBytes: capacity, Core: zws.Options{
+				wsurex.Options{Sessions: 1, Accept: accept, Quantum: 1, InputBytes: capacity, OnOpen: onOpen, Core: zws.Options{
 					Check: func(e zws.Event) error {
 						if !e.Chunk.Begin || !e.Chunk.End || len(e.Chunk.Data) != 6 {
 							return zws.ErrProtocolViolation
@@ -1082,6 +1084,9 @@ func TestBindingWrappedInput(t *testing.T) {
 				left = left[n:]
 				if moved, err := transport(p.client, p.server); !moved || err != nil {
 					t.Fatalf("DATA transfer %t %v", moved, err)
+				}
+				if len(left) == 0 && !server.Valid() {
+					t.Fatal("END_STREAM revoked the session before its buffered Close")
 				}
 			}
 			send(capacity + 2) // The first callback consumes the base header.

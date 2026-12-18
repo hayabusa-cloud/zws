@@ -44,6 +44,9 @@ type session struct {
 	deadline              time.Time
 }
 
+// Apply END_STREAM only after consuming the last buffered byte.
+func (s *session) atInputEnd() bool { return s.inputEnd && s.pending == 0 }
+
 // Session identifies one established WebSocket on its HTTP/2 stream. Copies
 // refer to the same session. Send, Ping and Close check that identity on each
 // call. Use the handle on the binding's serialized owner.
@@ -58,17 +61,26 @@ func (s Session) lookup() *session {
 		return nil
 	}
 	x := &s.binding.sessions[s.slot]
-	if x.phase != published || x.revoked || x.parentEOF || x.generation != s.generation || !x.stream.Valid() || x.core.Phase() == zws.WsPhaseClosed {
+	// The stream expires with its parent. Abort closes the core before
+	// callbacks run, even if the driver still has tickets to collect.
+	if x.phase != published || x.generation != s.generation || !x.stream.Valid() {
+		return nil
+	}
+	// An open connection at EOF can no longer receive a peer Close.
+	// Stop commands while the driver settles earlier writes.
+	phase := x.core.Phase()
+	if phase == zws.WsPhaseClosed || x.atInputEnd() && phase == zws.WsPhaseOpen {
 		return nil
 	}
 	return x
 }
 
-// Valid reports whether this handle still refers to an established session that is live.
+// Valid reports whether the session is live. An open session becomes stale
+// as soon as input ends without a peer Close, even before OnClose runs.
 func (s Session) Valid() bool { return s.lookup() != nil }
 
 // Send admits one text or binary message under [zws.Conn.Send]'s contract.
-// It returns [zws.ErrStale] if the session has retired.
+// It returns [zws.ErrStale] if the session is no longer live.
 func (s Session) Send(opcode uint8, payload []byte) (zws.Ticket, error) {
 	if x := s.lookup(); x != nil {
 		return x.core.Send(opcode, payload)

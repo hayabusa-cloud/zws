@@ -6,7 +6,13 @@ Client frames are masked, server frames unmasked. Reserved bits/opcodes, nonmini
 
 The direct server checks GET, Host, the connection upgrade, version 13 and a 16-byte nonce. It declines extensions and authorizes an optional subprotocol. A refused reply closes the connection. A successful reply hands any retained input suffix to the same server core used by HTTP/2.
 
-The H2 adapter validates an http/https target, version 13 and subprotocol selection. It rejects malformed extension offers, accepts valid optional offers without selecting them, and negotiates no extensions. Client Open does not accept extension fields. Server Accept owns route, Origin and authentication policy. On the client, `OnOpen` runs after the binding validates a successful response without `END_STREAM`. On the server, it runs once the core accepts the successful response for output. On either role, Session.Subprotocol reports the selection from session-owned storage until closure. Sec-WebSocket-Key/Accept are not part of this profile.
+The HTTP/2 adapter validates the HTTP or HTTPS target, version 13 and the subprotocol selection. It rejects malformed extension offers and declines valid offers. Client `Open` accepts no extension fields. Server `Accept` decides the route, Origin and authentication policy. Extended CONNECT omits `Sec-WebSocket-Key` and `Sec-WebSocket-Accept`.
+
+For HTTP/2, the client must validate a successful response without `END_STREAM`. The server must queue the successful response ahead of DATA. For HTTP/1.1 Upgrade, the server must observe a successful 101 write and release of the response buffer.
+
+Wait for `OnOpen` before using the session. Both mounted bindings check any active opening deadline immediately before calling it. If the deadline has arrived, `OnOpenError` reports `zws.ErrDeadline`. In [manual HTTP/2 service](architecture.md#manual-service), when a deadline is due, call `Step` before delivering more headers.
+
+On both transports, `Session.Subprotocol()` returns a read-only slice while the session is live. It returns `nil` if no protocol was selected or the handle is stale. Early EOF can invalidate the handle before `OnClose`. Copy the name in `OnOpen` if you need it during cleanup.
 
 If HTTP/2 response admission returns `iox.ErrWouldBlock`, including a wrapped error, the server keeps the selection and retries the same opening when service resumes. Its original deadline still applies. An informational response such as `103 Early Hints` leaves the client waiting for the final response.
 

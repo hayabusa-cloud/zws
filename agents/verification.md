@@ -25,7 +25,9 @@ Copy only the executables to a real Linux 6.18+ host and run each with `-test.ti
 
 Run `go test -count=1 -run '^(TestSession|TestReceipt|TestEdit|TestRole|TestWithdraw|ExampleSession)' ./urex` for the controlled exchanges, partial DATA writes, cancellation and feed ordering. Run the complete native binaries for both middleware placements, simultaneous connections, grant changes and slot reuse. The callback and fixed role have first-use and steady-state allocation checks. Measure the typed reference separately.
 
-The [driver cases](../urex/driver_test.go) exercise shared commands, blocked openings, Close in either direction, delayed and failed masking, and both orders of parent notification and child service. When changing service order, run `TestSessionResponseWake`, `TestSessionResponseCloseTimeout` and `TestSessionSiblingWake`. They check work queued by `OnOpen` during a retry and by callbacks on other sessions. Run `TestSessionSiblingAbort` and `TestSessionAbortWithHeldResult` when changing retirement. They check both callback orders, stream reset and reuse after ticket return. Include the buffered end cases when changing parser budgets.
+In the [driver cases](../urex/driver_test.go), `TestSessionAutomaticControlMask/retry` checks the first manual turn after entropy returns. `TestSessionEarlyInputEnd` checks that the negotiated name becomes unavailable before `OnClose`. `TestSessionEarlyInputEndKeepsWrite` checks that a prior write can complete without admitting a new send.
+
+When changing service order, run `TestSessionResponseWake`, `TestSessionResponseCloseTimeout` and `TestSessionSiblingWake`. They check work queued by `OnOpen` during a retry and by callbacks on other sessions. Run `TestSessionSiblingAbort` and `TestSessionAbortWithHeldResult` when changing retirement. They check both callback orders, stream reset and reuse after ticket return. Include the buffered end cases when changing parser budgets.
 
 The core tests cover partial headers and payloads, read-only masking, text fragmentation, malformed input, assembly, partial writes, stale capabilities and retirement. The [command tests](../engine_order_test.go) exercise immediate ticket reuse inside a callback, cancellation with an exposed frame and the largest queue. `TestCoreProvisionedAllocations` counts allocations on first use and across the next 100 exchanges separately. See the [benchmark instructions](../BENCHMARKS.md) for workload comparisons.
 
@@ -33,9 +35,11 @@ When changing write completion, run [ExampleTicket_Observe](../engine_example_te
 
 For opening changes, run `TestSessionReopen`, `TestNativeRoleReopen`, `TestOpeningWakeAfterWithdrawal` and `TestOpeningEndsBeforeResponse`. These cover a ticket held across closure, both application driver orders, simultaneous withdrawals and a peer ending its stream before the server can send its response.
 
-The [HTTP/2 deadline tests](../urex/deadline_test.go) pause response delivery and a server retry on the owner. Check that each late opening fails once and the next stream can open. The manual test checks both directions of the final DATA frame just before, at and after the close deadline.
+For [GOAWAY](../urex/goaway_test.go), compare the `queued` and `peer-reset` cases in `TestOpeningDuringPeerShutdown`. The client reports `zws.ErrAbnormal` once in both cases. The server opens the new tunnel only in `peer-reset`.
 
-Check that a Close request gets the full default interval when issued by an earlier driver or by an [Upgrade callback](../upgrade/deadline_test.go). Delay the WebSocket driver after both TCP directions end and verify that a late close reports `zws.ErrDeadline`.
+The [HTTP/2 deadline tests](../urex/deadline_test.go) pause response delivery and a server retry on the owner. Check that each late opening fails once and the next stream can open. In the [Upgrade test](../upgrade/ownership_test.go) `TestOpeningExpiresWithinTurn/publication`, the peer receives 101 but the server reports `zws.ErrDeadline` and skips `OnOpen`.
+
+For a manual HTTP/2 close, test both directions of the final DATA frame just before, at and after the deadline. Check that a Close request gets the full default interval when issued by an earlier driver or by an [Upgrade callback](../upgrade/deadline_test.go). Delay the WebSocket driver after both TCP directions end and verify that a late close reports `zws.ErrDeadline`.
 
 In a one-slot reconnect test, return the completed application ticket and keep polling until `Policy.Stats().Residents` reaches zero. To test immediate reconnects separately, check the policy rejection count as well as `OnOpenError`.
 

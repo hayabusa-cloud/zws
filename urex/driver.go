@@ -225,7 +225,7 @@ func (b *Binding) read(s *session, now time.Time, state *urex.DriverState) {
 			state.Ready = true
 		}
 	}
-	end := s.inputEnd && s.pending == 0
+	end := s.atInputEnd()
 	if s.core.Phase() == zws.WsPhaseClosing {
 		arm := s.core.Deadline().IsZero()
 		if arm || end {

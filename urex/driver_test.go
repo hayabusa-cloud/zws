@@ -450,8 +450,13 @@ func TestSessionAutomaticControlMask(t *testing.T) {
 				if attempts == 0 || pongs != 0 || !client.Valid() || closed != 0 {
 					t.Fatal("lost pending Pong")
 				}
+				// Entropy became available. The manual owner schedules the retry.
+				before := attempts
 				resumed = true
-				p.a.Wake()
+				p.a.Step(p.now, false)
+				if attempts != before+1 {
+					t.Fatal("expected one mask attempt on the next manual turn")
+				}
 				if err = p.pump(); err != nil || pongs != 1 || closed != 0 {
 					t.Fatal("missed retry", err)
 				}
@@ -477,6 +482,96 @@ func flushParent(t *testing.T, src, dst *zh2.Conn) {
 		}
 	}
 	t.Fatal("pending parent output")
+}
+
+func TestSessionEarlyInputEnd(t *testing.T) {
+	var client, server wsurex.Session
+	var cause error
+	var closes int
+	p := newPair(t, wsurex.Options{
+		Sessions: 2, OnOpen: func(s wsurex.Session) { client = s },
+		Core: zws.Options{OnClose: func(_ *zws.Conn, err error) { closes++; cause = err }},
+	}, wsurex.Options{Sessions: 2, Accept: accept, OnOpen: func(s wsurex.Session) { server = s }}, zh2.Options{})
+	p.open(t)
+	sibling := client
+	p.open(t)
+	core := client.Core()
+	if got := string(client.Subprotocol()); got != "chat" {
+		t.Fatalf("negotiated %q, want chat", got)
+	}
+	// The last DATA carries a complete message but no WebSocket Close.
+	if _, err := server.Stream().SendData([]byte{0x82, 1, 'x'}, true); err != nil {
+		t.Fatal(err)
+	}
+	flushParent(t, p.server, p.client)
+	if got, ok := p.a.Session(core); ok || got != client || client.Valid() {
+		t.Error("unexpected session lookup after early END_STREAM", got, ok)
+	}
+	if client.Core() != nil || client.Stream() != (zh2.StreamRef{}) || client.Subprotocol() != nil {
+		t.Error("session still accessible after early END_STREAM")
+	}
+	if closes != 0 {
+		t.Error("OnClose ran before the WebSocket driver's turn")
+	}
+	if tk, err := client.Ping(nil); err != zws.ErrStale || tk != (zws.Ticket{}) {
+		t.Error("late Ping", tk, err)
+	}
+	// A new deadline must not replace the abnormal end already observed.
+	deadline := p.now.Add(time.Millisecond)
+	if err := client.Close(zws.CloseNormal, nil, deadline); err != zws.ErrStale {
+		t.Error("late Close", err)
+	}
+	p.a.Step(deadline, false)
+	if closes != 1 || cause != zws.ErrAbnormal || !sibling.Valid() {
+		t.Fatalf("closes %d, cause %v, sibling live %t", closes, cause, sibling.Valid())
+	}
+}
+
+func TestSessionEarlyInputEndKeepsWrite(t *testing.T) {
+	var client, server wsurex.Session
+	var order string
+	p := newPair(t, wsurex.Options{Sessions: 1, OnOpen: func(s wsurex.Session) { client = s }}, wsurex.Options{
+		Sessions: 1, Accept: accept, OnOpen: func(s wsurex.Session) { server = s },
+		Core: zws.Options{
+			OnComplete: func(tk zws.Ticket) {
+				want := zws.Result{Done: true, Released: true, Written: 2, WireWritten: 4}
+				if r, ok := tk.Observe(); !ok || r != want {
+					t.Fatal("prior write", r)
+				}
+				if err := tk.Return(); err != nil {
+					t.Fatal(err)
+				}
+				order += "write "
+				if next, err := server.Send(zws.OpText, []byte("next")); err != zws.ErrStale || next != (zws.Ticket{}) {
+					t.Fatal("send from completion", next, err)
+				}
+			},
+			OnClose: func(_ *zws.Conn, err error) {
+				if err != zws.ErrAbnormal {
+					t.Fatal("close cause", err)
+				}
+				order += "close"
+			},
+		},
+	}, zh2.Options{})
+	p.open(t)
+	if _, err := server.Send(zws.OpText, []byte("ok")); err != nil {
+		t.Fatal(err)
+	}
+	p.b.Step(p.now, false)
+	flushParent(t, p.server, p.client)
+	// The peer ends its output before the server collects the successful write.
+	if _, err := client.Stream().SendData(nil, true); err != nil {
+		t.Fatal(err)
+	}
+	flushParent(t, p.client, p.server)
+	if order != "" {
+		t.Fatal("callbacks before collection", order)
+	}
+	p.b.Step(p.now, false)
+	if order != "write close" {
+		t.Fatal("callback order", order)
+	}
 }
 
 func TestSessionOrderlyParentEnd(t *testing.T) {
@@ -508,6 +603,9 @@ func TestSessionOrderlyParentEnd(t *testing.T) {
 			flushParent(t, p.client, p.server)
 			step()
 			flushParent(t, p.server, p.client)
+			if !c.Valid() || cc.Phase() != zws.WsPhaseClosing {
+				t.Fatal("peer Close with END_STREAM revoked the client before its final DATA")
+			}
 			step()
 			flushParent(t, p.client, p.server)
 			if closed != 0 || cc.Phase() != zws.WsPhaseClosing || sc.Phase() != zws.WsPhaseClosing {

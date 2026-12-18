@@ -203,7 +203,8 @@ func (b *Binding) BindRuntime(r *urex.Runtime) { b.runtime = r }
 // BoundRuntime returns the bound Runtime, or nil before assembly.
 func (b *Binding) BoundRuntime() *urex.Runtime { return b.runtime }
 
-// Wake schedules service after an external policy/entropy prerequisite changes.
+// Wake schedules the mounted driver when policy or masking entropy changes.
+// A manual owner must schedule [Binding.Step] in its own event loop.
 func (b *Binding) Wake() { _ = b.driver.Wake() }
 func (b *Binding) coreWake(s *session) {
 	if s.slot < b.collected && s.visited {

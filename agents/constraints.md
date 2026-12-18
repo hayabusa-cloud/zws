@@ -8,7 +8,7 @@
 - `Send` reserves space and copies the bytes before returning success. On refusal, the caller still owns the unsent command. After success, retrying the command would send it twice.
 - One Output holds immutable wire bytes until exact completion. Abort does not release a live lower reader. Tickets remain returnable after closure.
 - `Output.Advance` records byte progress independently of its control result. `ErrWouldBlock`/`ErrMore` retain the output even with an empty suffix; later completion must still be reported, including EOF-only output.
-- A terminal write closes admission before the ticket callback runs. The ticket reports that write's byte prefix and error. The endpoint preserves its first terminal cause.
+- A terminal write error closes admission before `OnComplete`. The ticket records the bytes written and the write error. The connection keeps its first terminal cause. After success, `OnComplete` can return the ticket and reuse its slot if the session still accepts sends.
 - Cancel queued commands in slot order. An Abort from a cancellation callback fixes the cause immediately. Finish the current pass before calling OnClose. An exposed frame still belongs to its reader.
 - After callback-free revocation, ordinary owner service calls `Abort` to settle the close notification. Reuse requires that settlement, returned tickets and a released output.
 - Client masks require fresh unpredictable entropy for each frame. The core has no hidden entropy source.

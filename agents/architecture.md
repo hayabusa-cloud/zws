@@ -2,10 +2,10 @@
 
 Choose the listener by the handshake you expect. Both bindings use `zws.Conn` on a serialized `urex` owner. You can share message handlers and `zws.Options` across listeners. Each session stays on the owner that opened it.
 
-| Opening | Session identity | When the server calls `OnOpen` | Scope of a session failure |
+| Opening | Session identity | Server requirements before `OnOpen` | Scope of a session failure |
 |---|---|---|---|
-| [HTTP/2 Extended CONNECT](#http2-extended-connect) | HTTP/2 stream and session slot generations on the original connection | `zh2` accepts the successful response ahead of tunnel DATA | One stream while the parent remains healthy |
-| [HTTP/1.1 Upgrade](#http11-upgrade) | One `urex` endpoint generation | The local 101 write succeeds and the provider releases its buffer | One TCP connection |
+| [HTTP/2 Extended CONNECT](#http2-extended-connect) | HTTP/2 stream and session slot generations on the original connection | `zh2` queues the successful response ahead of tunnel DATA. The binding checks any active opening deadline. | One stream while the parent remains healthy |
+| [HTTP/1.1 Upgrade](#http11-upgrade) | One `urex` endpoint generation | The driver observes a successful 101 write and buffer release before the opening deadline. | One TCP connection |
 
 For `wss://`, terminate TLS upstream and route the two protocols to separate cleartext listeners. Use HTTP/2 prior knowledge on the CONNECT listener. The Upgrade listener handles inbound WebSocket openings only.
 
@@ -37,6 +37,8 @@ A local Close still allows required Pong replies until the peer sends Close. If 
 [Create the binding](../upgrade/example_test.go) with `upgrade.New`, call `Configure` on the dedicated runtime options, and mount `Middleware()` once. The [binding](../upgrade/binding.go) reserves a header buffer, a response buffer and a server core per slot.
 
 The driver validates one request and calls `Accept` with read-only fields borrowed for that call. Check the host, raw target, Origin and credentials. Select an offered subprotocol or return the empty string. A nil callback refuses the opening. If output blocks, the driver rechecks permission and the original deadline before retrying the stored response.
+
+Wait for `OnOpen` before using the session. The driver checks the deadline again after collecting the write result. If the deadline has arrived, `OnOpenError` reports `zws.ErrDeadline` even if the peer already received the 101 response.
 
 ### Input and output
 
@@ -71,9 +73,11 @@ The finalizer revokes access before descriptor reuse. The driver still collects 
 
 The client supplies `:method` CONNECT, `:protocol` websocket, the target pseudo-fields and WebSocket version 13. Call `ws.Open(core, headers)` inside `OnReady`. To defer the request, save the endpoint from `h2.Endpoint(core)` there and call `ws.OpenEndpoint(endpoint, headers)` later on that owner. A retired endpoint or one from another binding yields `zws.ErrStale`.
 
-Only a successful call queues a request and returns a stream. The client receives `OnOpen` after validating the response. The server orders the successful response ahead of DATA. If it refuses the opening, it resets that stream and reports `OnOpenError` even when all slots are occupied. Resets for ordinary HTTP streams still reach `OnReset`.
+Only a successful call queues a request and returns a stream. Keep the stream reference to identify the opening in `OnOpenError`. Once the client validates the response and checks the deadline, `OnOpen` supplies the `Session` for WebSocket commands.
 
-On a mounted client, `OpenTimeout` starts when HTTP/2 admits CONNECT. On a mounted server it starts when the response first blocks. Both sides check the original deadline before `OnOpen`. A late response yields `zws.ErrDeadline` even in the poll that woke the driver.
+A server that refuses the opening resets that stream and reports `OnOpenError` even when all slots are occupied. Resets for ordinary HTTP streams still reach `OnReset`.
+
+On a mounted client, `OpenTimeout` starts when HTTP/2 admits CONNECT. On a mounted server it starts when the response first blocks. Both sides check the original deadline immediately before `OnOpen`. If a response retry starts on time but finishes at or after the deadline, the server reports `zws.ErrDeadline` through `OnOpenError`.
 
 The client offers distinct subprotocol tokens. The server ignores empty list elements across field lines and requires at least one token when the field is present. It may select one offered name or omit the selection. [RFC 6455 §4.3](https://www.rfc-editor.org/rfc/rfc6455.html#section-4.3) · [RFC 9110 §5.6.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-5.6.1)
 
@@ -85,7 +89,9 @@ On `iox.ErrWouldBlock`, retain the endpoint and headers. When an opening finds a
 
 When the input queue is empty, the parser reads directly from the HTTP/2 callback. The binding copies only the unread suffix into a circular buffer before the borrow ends. Further arrivals follow the queued bytes in order. A suffix that exceeds the remaining capacity resets that stream.
 
-The driver passes both sides of a wrap to [`Conn.InputPair`](../engine_input.go) with one step budget. A wrap inside a payload chunk uses the core's existing scratch space. The guard and callback see the same chunk as they would in contiguous storage. The driver applies the stream end after the last byte.
+The driver passes both sides of a wrap to [`Conn.InputPair`](../engine_input.go) with one step budget. A wrap inside a payload chunk uses the core's existing scratch space. The guard and callback see the same chunk as they would in contiguous storage.
+
+The binding processes all buffered bytes before applying `END_STREAM`. If the WebSocket is still open at that point, its session immediately becomes stale. New commands return `zws.ErrStale`, including commands issued from a completion callback. The driver collects completed writes before reporting `zws.ErrAbnormal` to `OnClose`.
 
 [`Binding.Session`](../urex/session.go) locates a callback's core through a fixed index built at startup. A single-slot binding checks its only core directly. A core can serve a later connection, so retain the generation-checked `Session` from `OnOpen` for future commands.
 
@@ -99,9 +105,13 @@ For each output, the binding minimizes the number of commands within the effecti
 
 ### Manual service
 
-For a manually driven HTTP/2 core, call `Wrap` and drive `Binding.Step` on the owner. Use the same clock on every call. The first step with an opening pending starts its timeout. If a callback opens another tunnel during that step, its timeout starts at the same clock sample. When a deadline is due, call `Step` before feeding the parent more headers.
+For manual service, pass the options returned by `Wrap` to `zh2.NewConn`. Schedule `Binding.Step` on the same owner after servicing HTTP/2. Use the same clock on every call. The first step with an opening pending starts its timeout. If a callback opens another tunnel during that step, its timeout starts at the same clock sample. When a deadline is due, call `Step` before feeding the parent more headers.
 
-Schedule another turn immediately if `Ready` is true. For example, a successful response retry uses the session’s offer for this turn. A send queued by `OnOpen` needs the next turn. A reset can also complete a ticket after the driver has already checked it. Otherwise wait for a wake or the earliest nonzero `Deadline`. [Driver tests](../urex/driver_test.go)
+Schedule another turn immediately if `Ready` is true. For example, a successful response retry uses the session’s offer for this turn. A send queued by `OnOpen` needs the next turn. A reset can also complete a ticket after the driver has already checked it.
+
+`Binding.Wake()` schedules only the mounted `urex` driver. In a manual loop, route `Core.Wake`, the parent’s `Wake` and external readiness signals to your scheduler. When idle, wait for the next event or the earliest nonzero deadline. Run `Step` after the callback returns.
+
+For example, if masking a Pong returns `iox.ErrWouldBlock`, schedule a turn when entropy becomes available, even if `Ready` was false and `Deadline` was zero. [Driver tests](../urex/driver_test.go)
 
 ### Drain and shutdown
 
@@ -109,7 +119,11 @@ The WebSocket binding stops accepting work when its driver receives `Stop` or a 
 
 An HTTP/2 parent can outlive the binding. A late WebSocket CONNECT on that parent resets only its stream and reports `zws.ErrClosed` to `OnOpenError` without calling `Accept`. Ordinary HTTP requests still reach the parent handler.
 
-A draining parent returns `zh2.ErrDraining` for new openings even if all slots are occupied. A closed core still attached to the binding returns `zh2.ErrClosed`. When GOAWAY arrives, check whether the transport accepted the first HEADERS. An unsent CONNECT gets one `OnOpenError`. An admitted stream within the cutoff can still receive a response. Established siblings can continue. An opening error alone cannot justify repeating an action with side effects. [HTTP/2 request reliability](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.7)
+A draining parent returns `zh2.ErrDraining` for new openings even if all slots are occupied. A closed core still attached to the binding returns `zh2.ErrClosed`.
+
+If GOAWAY arrives while an opening is pending, keep driving HTTP/2 and the WebSocket binding until `OnOpen` or `OnOpenError` resolves it. `zh2` withdraws unsent requests. A CONNECT already sent on a stream within the peer’s cutoff can still succeed. Established siblings can continue.
+
+The client can receive `OnOpenError` with `zws.ErrAbnormal` both when CONNECT stayed in the local queue and when the server accepted it and then reset the stream. Retry on a new connection only if repeating the operation is safe or you have independent evidence that the peer did not process it. [HTTP/2 request reliability](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.7)
 
 Either the last DATA result or the peer’s END_STREAM can finish the close handshake. Check the deadline before reporting a clean close. Account for bytes and return the parent ticket even after expiry. If the parent closes cleanly, process the last write result and any retained input ending in END_STREAM before deciding the session outcome.
 
@@ -117,8 +131,25 @@ A connection failure affects all streams. A timeout on a healthy parent resets o
 
 ## Application exchanges
 
-The [typed edit example](../urex/example_session_test.go) uses a fresh `sess` role for each request. `takt.Step` reaches the first operation. On a retryable refusal, keep the same `kont` suspension and operand, then check the current grant through `cove` before retrying. Even `iox.ErrMore` from a send check admits nothing. On success, store the ticket and expected reply key before resuming the send once.
+The [typed edit example](../urex/example_session_test.go) sends two edits over one WebSocket. Request 17 adds 3 to revision 7. The reply carries ID 17 and revision 10. Request 18 adds 5 and gets revision 15. Each exchange uses a fresh `sess` role.
 
-`tempo.Both` tracks local write completion and a matching peer reply independently. Ending the role leaves the tunnel available for another edit. Canceling a receive consumes its wait once. The original session and key still identify a late reply. A [read-only feed](../urex/session_feed_test.go) can keep the next item for a fresh receive without a request key.
+1. Run `takt.Step` to reach the send. Check the current grant with `cove` before each attempt. On `iox.ErrWouldBlock` from `Session.Send`, keep the same `kont` suspension and payload until the owner can retry. A send check that returns `iox.ErrMore` also refuses admission.
+2. On success, save the ticket, session and request ID before resuming the send once. Track the local write and the peer reply independently with `tempo.Both`.
+3. In `OnMessage`, accept a timely reply for that session and ID. A different ID leaves the receive pending. Copy any bytes you need after the callback. Ending the role leaves the WebSocket open.
 
-A binding wake schedules protocol work. Record application grant changes and wake the [application driver](../urex/session_shared_test.go) on the same owner. Wakes may coalesce. Store each ticket and message until the application has handled it.
+The [exchange tests](../urex/session_exchange_test.go) exercise both orders for the first edit.
+
+| First event | Next action |
+|---|---|
+| The write succeeds (`early-return`) | Check the result, return the ticket once and keep waiting for reply 17. |
+| Reply 17 arrives (`late-driver`) | Finish the receive. Keep the ticket until `Done`, then check the result and return it once. |
+
+Canceling a receive consumes its wait once. Keep the original session and ID to recognize a late reply. A [read-only feed](../urex/session_feed_test.go) can keep the next item for a fresh receive without a request ID.
+
+When a grant changes, record it and wake the [application driver](../urex/session_shared_test.go) on the same owner. Wakes may coalesce.
+
+Run the example and tests from the repository root with the [native toolchain](verification.md). The example checks the output `17 10` followed by `18 15`.
+
+```sh
+go test -count=1 -v -run '^(ExampleSession_Send|TestEditAdmission|TestSessionReceiptOverlap|TestSessionTurn)$' ./urex
+```
