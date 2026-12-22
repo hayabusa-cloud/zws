@@ -54,7 +54,9 @@ The [module consumer](../.github/workflows/consumer.yml) installs a published ve
 | [Upgrade scheduling](../upgrade/scheduling_test.go) | Returned credit wakes blocked writers in order. Test [timeouts](../upgrade/deadline_test.go) after a callback starts closing. |
 | [Allocation cost](../BENCHMARKS.md) | Measure first use and reuse separately. Compare the typed role, fixed role and direct callbacks under equivalent work. |
 
-The server examples compile without starting a listener. For live exchanges, check [`TestNativeBothRolesAndMandatoryLifecycle`](../urex/native_test.go) and [`TestColdOpeningAndReuse`](../upgrade/native_test.go). Exercise middleware that consumes notifications, simultaneous connections, policy changes and shutdown with a held ticket.
+The binding examples compile without opening sockets. Run `go test -timeout 120s -count=1 -v ./examples/echo` to check the [loopback server](../examples/echo/main_linux.go). [TestEcho](../examples/echo/main_linux_test.go) sends the bound address in `Host`, checks the opening policy, reuses send slots, verifies the 4 KiB message limit and completes a normal close. `TestFullQueue` checks that a full queue triggers Close 1013 before the first write and that the canceled send’s ticket is returned.
+
+For the two bindings, check [`TestNativeBothRolesAndMandatoryLifecycle`](../urex/native_test.go) and [`TestColdOpeningAndReuse`](../upgrade/native_test.go). Exercise middleware that consumes notifications, simultaneous connections, policy changes and shutdown with a held ticket.
 
 For a one-slot reconnect after retirement, return the ticket and poll until `Policy.Stats().Residents` reaches zero. For immediate reconnect, also inspect the policy rejection count.
 

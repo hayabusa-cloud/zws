@@ -5,7 +5,7 @@
 | Starting point | Use | Example |
 |---|---|---|
 | Existing HTTP/2 service or client | [Extended CONNECT](architecture.md#http2-extended-connect) on one stream alongside ordinary HTTP traffic | [Echo server](../urex/example_test.go) · [Open a tunnel](../README.md#open-an-http2-tunnel-to-another-service) |
-| Incoming HTTP/1.1 WebSocket requests | [Upgrade](architecture.md#http11-upgrade) on a dedicated listener | [Upgrade server](../upgrade/example_test.go) |
+| Incoming HTTP/1.1 WebSocket requests | [Upgrade](architecture.md#http11-upgrade) on a dedicated listener | [Local echo server](../examples/echo/main_linux.go) · [Behind a proxy](../upgrade/example_test.go) |
 | Established ordered byte stream | [`zws.Conn`](constraints.md) with explicit input, output and EOF | [Split input and partial writes](../engine_example_test.go) |
 | Synchronous frame writer | [`WsConn` and `WriteFunc`](implementation.md#synchronous-adapter) | [Writer and receive tests](../conn_test.go) |
 

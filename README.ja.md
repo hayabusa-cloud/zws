@@ -24,19 +24,59 @@ HTTP/1.1 の Upgrade が成功すると、その TCP 接続は 1 つの WebSocke
 
 ## はじめに
 
+両方のアダプターをインストールするには、利用する Go モジュールのディレクトリで次のコマンドを実行します。
+
+```sh
+go get code.hybscloud.com/zws/urex code.hybscloud.com/zws/upgrade
+```
+
 サーバーを起動せずにポータブルコアを試せます。Go 1.27 以降と [go.mod](go.mod) に記載された依存モジュールを用意し、リポジトリのルートで[部分書き込みの例](engine_example_test.go)を実行してください。
 
 ```sh
-go test -count=1 -v -run '^ExampleConn_Send$' .
+go test -timeout 120s -count=1 -v -run '^ExampleConn_Send$' .
 ```
 
 ヘッダーと `hello` の先頭 2 バイトを書き込んだところで処理が止まっても、残りの `llo` から書き込みを再開できることを確認します。テストに成功すると `PASS` と表示されます。
 
 どちらの [Linux アダプター](agents/implementation.md#linux-binding)を使う場合も、`io_uring` を有効にした Linux 6.18 以降が必要です。CI では [atomix の組み込み関数に対応した Go コンパイラ](.github/setup-go.sh)を使います。
 
-`wss://` を使う場合は、リバースプロキシで TLS を終端します。以下の例では、プロキシはポート 8080 に最初から平文の HTTP/2 で接続します。HTTP/1.1 の Upgrade リクエストはポート 8081 に転送します。
+### ローカルでエコーサーバーを起動する
+
+リポジトリのルートで [HTTP/1.1 エコーサーバー](examples/echo/main_linux.go)を起動します。ループバックアドレスでのみ待ち受け、`Origin` ヘッダーのない `/chat` へのリクエストだけを受け付けます。
+
+```sh
+go run ./examples/echo
+```
+
+サーバーに `Listening on ws://127.0.0.1:8081/chat` と表示されたら、別のターミナルで Node.js 24 を使って次のクライアントを実行します。
+
+```sh
+node -e '
+const ws = new WebSocket("ws://127.0.0.1:8081/chat")
+const timer = setTimeout(() => { throw new Error("Echo timed out") }, 5000)
+let echoed = false
+ws.onopen = () => ws.send("hello")
+ws.onmessage = ({ data }) => {
+  if (data !== "hello") throw new Error("Unexpected echo")
+  echoed = true
+  console.log(data)
+  ws.close(1000)
+}
+ws.onclose = ({ code, wasClean }) => {
+  clearTimeout(timer)
+  console.log("Close", code)
+  if (!echoed || code !== 1000 || !wasClean) process.exitCode = 1
+}
+'
+```
+
+クライアントには `hello`、続いて `Close 1000` が表示されます。5 秒以内に期待どおりの応答を受け取り、接続を正常に閉じた場合にのみ、クライアントは終了コード 0 を返します。サーバー側のターミナルで Ctrl+C を押してポート 8081 を解放します。
+
+Go だけで動作を確認するには、`go test -timeout 120s -count=1 -v -run '^TestEcho$' ./examples/echo` を実行します。テストは空いているポートで専用のサーバーを起動し、成功すると `PASS` と表示します。
 
 ## HTTP/2 でエコーサービスを提供する
+
+`wss://` を使う場合は、リバースプロキシで TLS を終端します。以下の例では、プロキシはポート 8080 に最初から平文の HTTP/2 で接続します。HTTP/1.1 の Upgrade リクエストはポート 8081 に転送します。
 
 エコーサーバーは、Origin ヘッダーが `https://example.com` の `/chat` 宛てのリクエストを受け付けます。`echo` ハンドラーは 4 KiB 以下のテキストまたはバイナリメッセージを 1 件ずつ最後まで受信し、そのまま送り返します。返信時に送信キューが満杯なら、そのストリームでコード 1013 の終了ハンドシェイクを開始します。
 

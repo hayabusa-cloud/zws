@@ -21,6 +21,6 @@ For complex exchanges, use [Koto](https://code.hybscloud.com/Koto) to reason abo
 
 ## Verify
 
-With Go 1.27+, run `go test -count=1 -run '^ExampleConn_Send$' .` at the repository root. The example checks that a partial write resumes at the first unsent byte. For either binding, follow the [Linux checks](agents/verification.md#native-bindings).
+With Go 1.27+, run `go test -timeout 120s -count=1 -run '^ExampleConn_Send$' .` at the repository root. The example checks that a partial write resumes at the first unsent byte. Try the [loopback echo server](README.md#run-a-local-echo-server) on Linux. For either binding, follow the [Linux checks](agents/verification.md#native-bindings).
 
 [Caller guide](agents/INDEX.md) · [Contributing](agents/AGENTS.md)
