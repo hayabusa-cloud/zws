@@ -24,19 +24,59 @@ HTTP/1.1 Upgrade 成功后，整条 TCP 连接由一个 WebSocket 独占。要�
 
 ## 快速上手
 
+要安装两种适配层，请在自己的 Go 模块中运行以下命令。
+
+```sh
+go get code.hybscloud.com/zws/urex code.hybscloud.com/zws/upgrade
+```
+
 无需启动服务器即可试用可移植核心。准备好 Go 1.27 或更高版本和 [go.mod](go.mod) 中列出的依赖后，在仓库根目录运行[部分写入示例](engine_example_test.go)。
 
 ```sh
-go test -count=1 -v -run '^ExampleConn_Send$' .
+go test -timeout 120s -count=1 -v -run '^ExampleConn_Send$' .
 ```
 
 示例模拟写完帧头和 `hello` 的前两个字节后暂时无法继续写入的情况。测试会检查下次写入是否从剩余的 `llo` 开始，通过时显示 `PASS`。
 
 两种[原生适配层](agents/implementation.md#linux-binding)都需要启用 `io_uring` 的 Linux 6.18 或更高版本。CI 使用[支持 atomix 内建函数的 Go 编译器](.github/setup-go.sh)。
 
-使用 `wss://` 时，请在反向代理上终止 TLS。下文示例中，代理直接以明文 HTTP/2 连接 8080 端口，无需协商协议，并将 HTTP/1.1 Upgrade 请求转发到 8081 端口。
+### 在本机运行回显服务器
+
+在仓库根目录启动 [HTTP/1.1 回显服务器](examples/echo/main_linux.go)。它只监听回环地址，只接受发往 `/chat` 且不带 `Origin` 请求头的请求。
+
+```sh
+go run ./examples/echo
+```
+
+当服务器输出 `Listening on ws://127.0.0.1:8081/chat` 时，在另一个终端中使用 Node.js 24 运行以下客户端。
+
+```sh
+node -e '
+const ws = new WebSocket("ws://127.0.0.1:8081/chat")
+const timer = setTimeout(() => { throw new Error("Echo timed out") }, 5000)
+let echoed = false
+ws.onopen = () => ws.send("hello")
+ws.onmessage = ({ data }) => {
+  if (data !== "hello") throw new Error("Unexpected echo")
+  echoed = true
+  console.log(data)
+  ws.close(1000)
+}
+ws.onclose = ({ code, wasClean }) => {
+  clearTimeout(timer)
+  console.log("Close", code)
+  if (!echoed || code !== 1000 || !wasClean) process.exitCode = 1
+}
+'
+```
+
+客户端依次输出 `hello` 和 `Close 1000`。只有在五秒内收到预期的回显并正常关闭连接，客户端才会以状态码 0 退出。在服务器所在的终端按 Ctrl+C 释放 8081 端口。
+
+如果只用 Go 验证收发过程，请运行 `go test -timeout 120s -count=1 -v -run '^TestEcho$' ./examples/echo`。测试会在空闲端口启动自己的服务器，成功后输出 `PASS`。
 
 ## 通过 HTTP/2 提供回显服务
+
+使用 `wss://` 时，请在反向代理上终止 TLS。下文示例中，代理直接以明文 HTTP/2 连接 8080 端口，无需协商协议，并将 HTTP/1.1 Upgrade 请求转发到 8081 端口。
 
 回显服务器接受路径为 `/chat` 且 Origin 头为 `https://example.com` 的请求。`echo` 处理函数原样发回每条完整的文本或二进制消息，单条消息上限为 4 KiB。若回复时发送队列已满，处理函数会在该流上以状态码 1013 发起关闭握手。
 

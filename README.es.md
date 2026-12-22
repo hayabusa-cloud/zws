@@ -24,19 +24,59 @@ Ninguno de los dos adaptadores admite HTTP/3 ni extensiones de WebSocket como la
 
 ## Primeros pasos
 
+Para instalar ambos adaptadores, ejecute este comando en su módulo de Go.
+
+```sh
+go get code.hybscloud.com/zws/urex code.hybscloud.com/zws/upgrade
+```
+
 Puede probar el núcleo portátil sin iniciar un servidor. Con Go 1.27 o posterior y las dependencias de [go.mod](go.mod), ejecute el [ejemplo de escritura parcial](engine_example_test.go) desde la raíz del repositorio.
 
 ```sh
-go test -count=1 -v -run '^ExampleConn_Send$' .
+go test -timeout 120s -count=1 -v -run '^ExampleConn_Send$' .
 ```
 
 El ejemplo simula una interrupción tras escribir la cabecera y los dos primeros bytes de `hello`. Si la escritura se reanuda con `llo`, la prueba muestra `PASS`.
 
 Los dos [adaptadores nativos](agents/implementation.md#linux-binding) requieren Linux 6.18 o posterior con `io_uring` habilitado. La integración continua usa el [compilador de Go con funciones intrínsecas de atomix](.github/setup-go.sh).
 
-Para usar `wss://`, configure un proxy inverso que termine la conexión TLS. En los ejemplos siguientes, el proxy se conecta al puerto 8080 directamente por HTTP/2 en claro, sin negociación previa, y reenvía las solicitudes de Upgrade de HTTP/1.1 al puerto 8081.
+### Ejecutar un servidor de eco local
+
+Desde la raíz del repositorio, inicie el [servidor de eco HTTP/1.1](examples/echo/main_linux.go). Solo escucha en la interfaz de bucle local y acepta solicitudes a `/chat` sin la cabecera `Origin`.
+
+```sh
+go run ./examples/echo
+```
+
+Cuando el servidor muestre `Listening on ws://127.0.0.1:8081/chat`, ejecute este cliente en otra terminal con Node.js 24.
+
+```sh
+node -e '
+const ws = new WebSocket("ws://127.0.0.1:8081/chat")
+const timer = setTimeout(() => { throw new Error("Echo timed out") }, 5000)
+let echoed = false
+ws.onopen = () => ws.send("hello")
+ws.onmessage = ({ data }) => {
+  if (data !== "hello") throw new Error("Unexpected echo")
+  echoed = true
+  console.log(data)
+  ws.close(1000)
+}
+ws.onclose = ({ code, wasClean }) => {
+  clearTimeout(timer)
+  console.log("Close", code)
+  if (!echoed || code !== 1000 || !wasClean) process.exitCode = 1
+}
+'
+```
+
+El cliente muestra `hello` y `Close 1000`. Solo termina con éxito si recibe el eco esperado y la conexión se cierra con normalidad en menos de cinco segundos. Pulse Ctrl+C en la terminal del servidor para liberar el puerto 8081.
+
+Para comprobar el intercambio solo con Go, ejecute `go test -timeout 120s -count=1 -v -run '^TestEcho$' ./examples/echo`. La prueba inicia su propio servidor en un puerto libre y muestra `PASS` si todo funciona.
 
 ## Implementar un servicio de eco sobre HTTP/2
+
+Para usar `wss://`, configure un proxy inverso que termine la conexión TLS. En los ejemplos siguientes, el proxy se conecta al puerto 8080 directamente por HTTP/2 en claro, sin negociación previa, y reenvía las solicitudes de Upgrade de HTTP/1.1 al puerto 8081.
 
 El servidor de eco acepta solicitudes para `/chat` si el valor de la cabecera Origin es `https://example.com`. El manejador `echo` devuelve cada mensaje de texto o binario de hasta 4 KiB en cuanto lo recibe completo. Si al responder encuentra la cola de envío llena, inicia el cierre del WebSocket en ese flujo con el código 1013.
 

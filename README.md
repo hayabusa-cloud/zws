@@ -24,19 +24,59 @@ Neither binding supports HTTP/3 or WebSocket extensions such as compression.
 
 ## Getting started
 
+To install both bindings, run this command in your Go module.
+
+```sh
+go get code.hybscloud.com/zws/urex code.hybscloud.com/zws/upgrade
+```
+
 You can try the portable core without starting a server. With Go 1.27 or later and the dependencies in [go.mod](go.mod), run the [partial write example](engine_example_test.go) from the repository root.
 
 ```sh
-go test -count=1 -v -run '^ExampleConn_Send$' .
+go test -timeout 120s -count=1 -v -run '^ExampleConn_Send$' .
 ```
 
 The test prints `PASS` if a write interrupted after the frame header and the first two bytes of `hello` resumes at `llo`.
 
 Both [native bindings](agents/implementation.md#linux-binding) require Linux 6.18 or later with `io_uring` enabled. CI uses the [Go compiler with atomix intrinsics](.github/setup-go.sh).
 
-For `wss://`, terminate TLS at a reverse proxy. In the examples below, the proxy connects directly to port 8080 using cleartext HTTP/2 with prior knowledge and forwards HTTP/1.1 Upgrade requests to port 8081.
+### Run a local echo server
+
+From the repository root, start the [HTTP/1.1 echo server](examples/echo/main_linux.go). It listens only on loopback and accepts requests for `/chat` without an `Origin` header.
+
+```sh
+go run ./examples/echo
+```
+
+When the server prints `Listening on ws://127.0.0.1:8081/chat`, run this client in a second terminal with Node.js 24.
+
+```sh
+node -e '
+const ws = new WebSocket("ws://127.0.0.1:8081/chat")
+const timer = setTimeout(() => { throw new Error("Echo timed out") }, 5000)
+let echoed = false
+ws.onopen = () => ws.send("hello")
+ws.onmessage = ({ data }) => {
+  if (data !== "hello") throw new Error("Unexpected echo")
+  echoed = true
+  console.log(data)
+  ws.close(1000)
+}
+ws.onclose = ({ code, wasClean }) => {
+  clearTimeout(timer)
+  console.log("Close", code)
+  if (!echoed || code !== 1000 || !wasClean) process.exitCode = 1
+}
+'
+```
+
+The client prints `hello` and `Close 1000`. It exits successfully only if it receives the expected echo and closes cleanly within five seconds. Press Ctrl+C in the server terminal to free port 8081.
+
+To check the exchange with Go alone, run `go test -timeout 120s -count=1 -v -run '^TestEcho$' ./examples/echo`. The test starts its own server on a free port and prints `PASS` on success.
 
 ## Serve an echo endpoint over HTTP/2
+
+For `wss://`, terminate TLS at a reverse proxy. In the examples below, the proxy connects directly to port 8080 using cleartext HTTP/2 with prior knowledge and forwards HTTP/1.1 Upgrade requests to port 8081.
 
 This echo server accepts requests for `/chat` with the Origin header set to `https://example.com`. The `echo` handler sends back each complete text or binary message up to 4 KiB. If the send queue is full when it tries to reply, it starts the closing handshake on that stream with code 1013.
 

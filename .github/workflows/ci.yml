@@ -148,7 +148,7 @@ jobs:
           modes=(normal race)
           if [[ "$RUNNER_ARCH" == X64 ]]; then modes+=(coverage); fi
           for mode in "${modes[@]}"; do
-            for pkg in zws offer testalloc handshake urex upgrade; do
+            for pkg in zws offer testalloc handshake urex upgrade echo; do
               test -x "$mode/$pkg.test"
             done
             for binary in "$mode"/*.test; do
@@ -193,5 +193,5 @@ jobs:
         with:
           use_oidc: true
           fail_ci_if_error: true
-          files: reports/zws.out,reports/offer.out,reports/testalloc.out,reports/handshake.out,reports/urex.out,reports/upgrade.out
+          files: reports/zws.out,reports/offer.out,reports/testalloc.out,reports/handshake.out,reports/urex.out,reports/upgrade.out,reports/echo.out
           disable_search: true
