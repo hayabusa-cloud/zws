@@ -17,4 +17,4 @@ Serialize execution. Respect the [callback rules](constraints.md#callbacks) and 
 
 ## Check changes
 
-Add a black-box regression that exercises the public call, its result and the next legal action. Update examples and [wire fixtures](../spec/README.md) when their contracts change. Run the affected [checks](verification.md) and keep protocol, runtime and [cost measurements](../BENCHMARKS.md) separate. Publish reproducible measurement instructions and describe user-visible changes in release notes.
+Add a black-box regression that exercises the public call, its result and the next legal action. Update examples and [wire fixtures](../spec/README.md) when their contracts change. Run the affected [checks](verification.md#contributor-checks) and keep protocol, runtime and [cost measurements](../BENCHMARKS.md) separate. Publish reproducible measurement instructions and describe user-visible changes in release notes.

@@ -462,9 +462,9 @@ func TestBindingCallbackAbortIsolatesChild(t *testing.T) {
 }
 
 func TestBindingBlockedResponseAndOpeningDeadline(t *testing.T) {
-	ready := false
 	refusal := fmt.Errorf("response capacity: %w", iox.ErrWouldBlock)
 	var stream zh2.StreamRef
+	var serverErr error
 	var accepts, opens, failures int
 	p := newPair(t, wsurex.Options{
 		OnOpen:      func(wsurex.Session) { opens++ },
@@ -475,9 +475,10 @@ func TestBindingBlockedResponseAndOpeningDeadline(t *testing.T) {
 			accepts++
 			return accept(r, hs)
 		},
-		OnOpen: func(wsurex.Session) { opens++ },
+		OnOpen:      func(wsurex.Session) { opens++ },
+		OnOpenError: func(_ zh2.StreamRef, err error) { serverErr = err },
 	}, zh2.Options{Check: func(e zh2.Event) error {
-		if e.Frontier == zh2.SendHeadersFrontier && e.Headers[0].Value == "200" && !ready {
+		if e.Frontier == zh2.SendHeadersFrontier && e.Headers[0].Value == "200" {
 			return refusal
 		}
 		return nil
@@ -486,8 +487,15 @@ func TestBindingBlockedResponseAndOpeningDeadline(t *testing.T) {
 	if opens != 0 || failures != 0 || accepts != 1 {
 		t.Fatalf("waiting for response capacity: accepts=%d opens=%d failures=%d", accepts, opens, failures)
 	}
-	if s := p.b.Step(p.now, false); s.Ready || s.Deadline.IsZero() {
+	due := p.now.Add(5 * time.Second)
+	if s := p.b.Step(p.now, false); s.Ready || !s.Deadline.Equal(due) {
 		t.Fatalf("blocked service %+v", s)
+	}
+	// A policy can keep the response pending after capacity returns.
+	refusal = fmt.Errorf("response policy: %w", iox.ErrMore)
+	p.now = p.now.Add(time.Second)
+	if s := p.b.Step(p.now, false); s.Ready || !s.Deadline.Equal(due) || serverErr != nil {
+		t.Fatalf("pending response %+v, opening error %v", s, serverErr)
 	}
 	informational, err := stream.SendConnectResponse("103", false)
 	if err != nil {
@@ -502,24 +510,29 @@ func TestBindingBlockedResponseAndOpeningDeadline(t *testing.T) {
 	if _, live := informational.Observe(); live {
 		t.Fatal("ordinary HTTP completion hook did not return the informational response ticket")
 	}
-	ready = true
+	refusal = nil
 	if err := p.pump(); err != nil {
 		t.Fatal(err)
 	}
 	if opens != 2 || failures != 0 || accepts != 1 {
 		t.Fatalf("after final response: accepts=%d opens=%d failures=%d", accepts, opens, failures)
 	}
-	ready = false
-	refusal = iox.ErrWouldBlock
+	refusal = iox.ErrMore
 	if _, err := p.a.Open(p.client, request); err != nil {
 		t.Fatal(err)
 	}
-	_ = p.pump()
-	due := p.b.Step(p.now, false).Deadline
+	if err := p.pump(); err != nil {
+		t.Fatal(err)
+	}
+	due = p.b.Step(p.now, false).Deadline
 	if want := p.now.Add(5 * time.Second); !due.Equal(want) {
 		t.Fatalf("opening deadline %v want %v", due, want)
 	}
 	p.now = due
+	p.b.Step(p.now, false)
+	if serverErr != zws.ErrDeadline {
+		t.Fatalf("opening error at deadline = %v", serverErr)
+	}
 	if err := p.pump(); err != nil {
 		t.Fatal(err)
 	}

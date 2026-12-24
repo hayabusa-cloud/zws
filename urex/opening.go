@@ -13,7 +13,6 @@ import (
 	"time"
 	"unsafe"
 
-	"code.hybscloud.com/iox"
 	"code.hybscloud.com/urex"
 	"code.hybscloud.com/zh2"
 	"code.hybscloud.com/zws"
@@ -180,10 +179,10 @@ func (b *Binding) respond(s *session) {
 	}
 	t, err := s.stream.SendHeaders(s.response[:n], false)
 	if err != nil {
-		if iox.IsWouldBlock(err) {
-			b.armOpening(s)
-		} else {
+		if failed(err) {
 			b.fail(s, err)
+		} else {
+			b.armOpening(s)
 		}
 		return
 	}
