@@ -7,7 +7,7 @@ Both listeners use the same WebSocket frame format. The [HTTP/2 binding](../urex
 With Go 1.27 or later, run the [frame tests](../vectors_test.go) from the repository root. The test binary embeds [frames.json](vectors/frames.json), so you can run it without a server or separate test data.
 
 ```sh
-go test -count=1 -run '^TestSharedFrame(Error)?Vectors$' .
+go test -count=1 -timeout=120s -run '^TestSharedFrame(Error)?Vectors$' .
 ```
 
 Go reports `ok` for `code.hybscloud.com/zws` when the tests pass. For each valid frame, the tests check the header, masking key and payload, then re-encode the frame and compare the bytes with the original. For incomplete or invalid frames, they check the error returned by `ParseFrame`.

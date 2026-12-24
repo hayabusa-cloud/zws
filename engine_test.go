@@ -871,8 +871,19 @@ func TestCoreCloseWaitsForBothWireAndEnd(t *testing.T) {
 		if err != nil || !o.End() {
 			t.Fatal(err)
 		}
-		_ = o.Accept()
-		_ = o.Advance(len(o.Bytes()), nil)
+		if err := o.Accept(); err != nil {
+			t.Fatal(err)
+		}
+		// The Close frame is written, but the transport still owes EOF.
+		if err := o.Advance(len(o.Bytes()), iox.ErrMore); err != iox.ErrMore {
+			t.Fatal(err)
+		}
+		if next, err := c.NextOutput(); err != nil || next != o || len(next.Bytes()) != 0 || !next.End() || closed != 0 {
+			t.Fatal("lost pending EOF", err, closed)
+		}
+		if err := o.Advance(0, nil); err != nil {
+			t.Fatal(err)
+		}
 		if closed != 1 || !c.Retired() {
 			t.Fatalf("close %d retired %t", closed, c.Retired())
 		}

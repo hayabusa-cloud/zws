@@ -37,6 +37,9 @@ import (
 // OpenTimeout and CloseTimeout default to five seconds each.
 // A mounted client starts OpenTimeout when HTTP/2 admits the request.
 // A mounted server starts the timer when its response first blocks.
+// On [iox.ErrWouldBlock] or [iox.ErrMore] from response admission, the
+// server keeps the selection and deadline. Call [Binding.Wake] when an
+// external guard permits the response, or schedule [Binding.Step] manually.
 // A pending opening must finish before the deadline.
 // CloseTimeout starts when the driver first sees a closing session without
 // a deadline. The first deadline stays in effect. See [Binding.Step] for
@@ -245,8 +248,8 @@ func (b *Binding) data(r zh2.StreamRef, d zh2.DataChunk, end bool) {
 	b.Wake()
 }
 
-// Each exhausted input quantum produces ErrMore. Match direct controls
-// before iox searches wrappers, which can allocate interface caches.
+// Match direct input and admission signals before iox searches wrappers,
+// which can allocate interface caches.
 func failed(err error) bool {
 	return err != iox.ErrMore && err != iox.ErrWouldBlock && iox.IsFailure(err)
 }
