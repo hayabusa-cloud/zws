@@ -29,7 +29,7 @@ To abort a sibling on this owner, borrow `c := s.Core()` for this turn. If `c !=
 | `OnComplete` runs or `Ticket.Observe()` reports `Done` | Read `Written` for payload bytes, `WireWritten` for the total including framing and `Err` for the local result. Return the ticket even on failure. |
 | `OnClose` runs | Record the connection cause. Keep collecting tickets. The [last write](../engine_example_test.go) can finish later with a different error. |
 
-Call `Ticket.Return()` once after completion. An early return gives `iox.ErrWouldBlock`. Success frees one `Commands` slot and invalidates all ticket copies. The binding may need [another turn](verification.md#http2-tunnels) to free the session slot.
+Call `Ticket.Return()` once after completion. An early return gives `iox.ErrWouldBlock`. Success [frees one command slot](../engine_example_test.go) and invalidates all ticket copies. The binding may need [another turn](verification.md#http2-tunnels) to free the session slot.
 
 Track a [matching reply](#application-exchanges) or `OnPong` independently of the ticket.
 
@@ -65,7 +65,7 @@ One `zh2/urex` owner parses the connection and controls flow for all DATA, inclu
 
 Prepare the [CONNECT headers](../README.md#open-an-http2-tunnel-to-another-service). In `OnReady`, call `ws.Open(conn, headers)` for an immediate attempt. To defer or retry, capture `endpoint, ok := h2.Endpoint(conn)` while `conn` is borrowed. If `ok`, keep the endpoint for `ws.OpenEndpoint(endpoint, headers)` on the same owner.
 
-Only a `nil` error queues CONNECT. Handle refusals at the call site.
+Only a `nil` error queues CONNECT. Handle refusals at the call site. `OnOpenError` covers failures after the client has queued the request.
 
 | Opening result | Next action |
 |---|---|
@@ -76,9 +76,9 @@ Only a `nil` error queues CONNECT. Handle refusals at the call site.
 | `zh2.ErrDraining` or `zh2.ErrClosed` | Stop opening streams on this connection. |
 | `zws.ErrClosed` from a stopped binding | Stop submitting WebSocket openings to this binding. |
 
-On a mounted client, `OpenTimeout` starts at CONNECT admission. On a mounted server, it starts when response admission first blocks.
+On a mounted client, `OpenTimeout` starts when HTTP/2 queues CONNECT. Use an application deadline to bound [retries before that point](../urex/opening_test.go).
 
-If the server’s HTTP/2 response guard returns `iox.ErrWouldBlock` or `iox.ErrMore`, the binding keeps the selected subprotocol and the original deadline. When permission changes, call `ws.Wake()` or schedule a [manual step](#manual-service). The retry checks permission again without repeating `Accept`. At the deadline the opening fails with `zws.ErrDeadline`.
+On a mounted server, `OpenTimeout` starts when the HTTP/2 response first blocks. If the response guard returns `iox.ErrWouldBlock` or `iox.ErrMore`, the binding keeps the selected subprotocol and the original deadline. When permission changes, call `ws.Wake()` or schedule a [manual step](#manual-service). The retry checks permission again without repeating `Accept`. At the deadline the opening fails with `zws.ErrDeadline`.
 
 The server resets refused streams and reports `OnOpenError`, even when all slots are busy.
 
@@ -112,11 +112,13 @@ A session failure normally resets only its stream. Connection failure affects ev
 
 The [edit client](../urex/example_session_test.go) sends two requests on one WebSocket. Starting at revision 7, edit 17 adds 3 and edit 18 adds 5. Each runs a fresh [`sess` role](../urex/session_protocol_test.go).
 
-1. Run `takt.Step` to reach the send. Check the grant with `cove` before each attempt. If `Session.Send` would block, keep the same `kont` suspension, payload and absolute deadline.
+1. Run `takt.Step` to reach the send. Before each attempt, use `step.Observe` to pair the `kont` suspension with current conditions. `PendingIf` checks both capacity and permission using `cove.All`. If permission is pending or `Session.Send` would block, keep the suspension, payload and absolute deadline.
 2. On success, record the ticket and the expected session and request ID before resuming the send once. Use `tempo.Both` to track local completion and the matching reply independently.
 3. In `OnMessage`, use `ws.Session(c)` to check the session, then match the request ID. Check the deadline when the reply arrives. A timely match completes the receive. Other IDs leave it pending. Here `sess.Close` ends one exchange and leaves the WebSocket open.
 
 Only a successful send advances the role. If `Check` returns `iox.ErrMore`, passing it through `takt.Advance` as a dispatch result would [consume the suspension without sending](../urex/session_exchange_test.go).
+
+If the [session starts closing](../urex/session_turn_test.go) while the client waits for permission, discard the pending send. If the request has already gone out, keep matching replies during the handshake.
 
 | First observation for edit 17 | What remains |
 |---|---|

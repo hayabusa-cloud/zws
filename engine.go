@@ -167,7 +167,7 @@ func (c *Conn) check(receive bool, chunk Chunk) error {
 }
 
 // Abort fixes a terminal failure and cancels unexposed commands. Exposed output
-// remains immutable until Advance reports its lower reader's final result.
+// remains immutable until the transport releases it and reports its final result.
 // Abort(nil) is abnormal closure; only the close handshake can succeed.
 func (c *Conn) Abort(err error) {
 	if err == nil {

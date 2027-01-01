@@ -37,7 +37,9 @@ type Request = handshake.Request
 // offers. Check Host, Target, Origin and any credentials before
 // returning an offered subprotocol (at most 1,024 bytes)
 // or the empty string. A nil Accept or a returned error refuses the request.
-// Accept must not reenter the owner. No extension is negotiated.
+// After a successful refusal write, OnOpenError receives the error returned
+// by Accept, even if it wraps an iox retry signal. Accept must not reenter
+// the owner. No extension is negotiated.
 //
 // OnOpen runs after the local 101 write succeeds and releases its storage.
 // OnOpenError reports opening failures after urex admits the endpoint.

@@ -74,9 +74,11 @@ func (b *Binding) Session(c *zws.Conn) (Session, bool) {
 	return Session{}, false
 }
 
-// Valid reports whether the session is live. Input loss or unexpected EOF
-// makes an open session stale before OnClose. All sessions become stale when
-// the runtime notifies the binding of shutdown, before disconnect callbacks.
+// Valid reports whether the session is live. A closing session can remain
+// valid even though [Session.Send] and [Session.Ping] reject new commands.
+// Input loss or unexpected EOF makes an open session stale before OnClose.
+// All sessions become stale when the runtime notifies the binding of
+// shutdown, before disconnect callbacks.
 func (s Session) Valid() bool { return s.lookup() != nil }
 
 // Send admits one text or binary message under [zws.Conn.Send]'s contract.

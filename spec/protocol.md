@@ -71,7 +71,7 @@ Send tickets describe local progress. They give the sender no evidence that the 
 
 - `Input` reports how many bytes it consumed, including on error. The caller retains the suffix `bytes[consumed:]`.
 - If `Send` returns an error, it has accepted no command. On success, it has copied the source and the caller can reuse it. The ticket reports when the command finishes locally.
-- Keep exposed output bytes immutable until the lower transport releases them and reports its progress through `Advance`. `Advance` counts the reported bytes even on error. With `iox.ErrWouldBlock` or `iox.ErrMore`, keep the output outstanding even if all its bytes have advanced.
+- Keep exposed output bytes immutable until the transport releases them. Report each wire prefix once, including progress on error. With `Advance`, `iox.ErrWouldBlock` and `iox.ErrMore` keep the output outstanding even after the last byte. With `Settle`, a completed write’s error is final. A successful short write leaves the suffix available in either case.
 - After sending Close, keep output available for Pong until the peer sends Close. Once both Close frames have been exchanged, the local transport can send EOF. If the Close bytes have already been sent, `Output.End()` is true and `Output.Bytes()` is empty. Call `Advance(0, nil)` on that output once the lower transport confirms EOF.
 
 A clean close requires sending the local Close, receiving the peer’s Close and completing tunnel EOF in both directions. An early EOF or reset is abnormal. Exposed output and completed tickets can outlive logical closure and must retire before connection storage is reused.

@@ -115,9 +115,8 @@ func (c *Conn) queueClose(p []byte) {
 }
 
 // Output is one immutable wire frame or an EOF-only record, with one progress cursor.
-// Bytes remain borrowed until Advance finishes the frame or reports failure.
-// Serialize all alias use; the binding must not Advance while a lower reader
-// still borrows Bytes. Accepted output cannot be withdrawn or replayed.
+// Serialize all alias use. Call [Output.Advance] or [Output.Settle] only after
+// the transport releases the bytes. Accepted output cannot be withdrawn or replayed.
 type Output struct {
 	conn           *Conn
 	parent, serial uint64
@@ -159,12 +158,25 @@ func (o Output) Accept() error {
 // Advance records n additional wire bytes, including progress reported with
 // an error. Wait for the transport to release the borrowed bytes first.
 // [iox.ErrWouldBlock] and [iox.ErrMore] keep the output live even when no
-// bytes remain. Report the final result on that same output.
+// bytes remain. Report the final result on that same output with [Output.Settle].
 //
 // A terminal write error closes the connection and completes the associated
 // ticket with that error. [Conn.Err] preserves any earlier close cause.
 // Advance returns nil when it has recorded a terminal write error.
 func (o Output) Advance(n int, err error) error {
+	return o.advance(n, err, false)
+}
+
+// Settle records n additional wire bytes from a completed transport write.
+// A successful short write leaves the suffix in [Output.Bytes]. Any non-nil
+// error closes the connection and completes the ticket with that error, even
+// if it matches [iox.ErrWouldBlock] or [iox.ErrMore]. Settle returns nil
+// once it records the result.
+func (o Output) Settle(n int, err error) error {
+	return o.advance(n, err, true)
+}
+
+func (o Output) advance(n int, err error, settled bool) error {
 	x := o.lookup()
 	if x == nil {
 		return ErrStale
@@ -181,7 +193,7 @@ func (o Output) Advance(n int, err error) error {
 	}
 	// A direct ErrMore can accompany the last byte. Avoid the wrapper
 	// search for this common case while preserving the original signal.
-	if err != nil && (err == iox.ErrMore || err == iox.ErrWouldBlock || iox.IsSemantic(err)) {
+	if !settled && err != nil && (err == iox.ErrMore || err == iox.ErrWouldBlock || iox.IsSemantic(err)) {
 		return err
 	}
 	fatal := err != nil

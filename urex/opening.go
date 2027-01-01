@@ -33,9 +33,12 @@ var ErrOpening = errors.New("zws/urex: WebSocket opening rejected")
 // For a valid request, a draining parent returns [zh2.ErrDraining] even
 // when all sessions are in use. On a live parent, a stopped WebSocket
 // binding returns [zws.ErrClosed].
-// On [iox.ErrWouldBlock], keep the request and retry after a relevant change.
-// Core.Wake signals session capacity. The parent and policy owners signal
-// their own changes. Only a nil error admits the request.
+//
+// Only a nil error queues CONNECT. On [iox.ErrWouldBlock], keep the request
+// and retry after a relevant change. If the HTTP/2 request guard returns
+// [iox.ErrMore], follow its retry policy. Neither refusal starts OpenTimeout
+// or triggers OnOpenError. Core.Wake signals session capacity. The parent
+// and policy owners signal their own changes.
 func (b *Binding) Open(c *zh2.Conn, headers []zh2.Header) (zh2.StreamRef, error) {
 	var e urex.Endpoint
 	if b.parent != nil {

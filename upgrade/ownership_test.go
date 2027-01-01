@@ -55,6 +55,7 @@ func TestOptions(t *testing.T) {
 
 func TestRejectedOpening(t *testing.T) {
 	denied := errors.New("access denied")
+	busy := errors.Join(denied, iox.ErrWouldBlock)
 	for _, tc := range []struct {
 		name, wire, status string
 		opts               upgrade.Options
@@ -63,6 +64,7 @@ func TestRejectedOpening(t *testing.T) {
 		{"invalid", "GET / HTTP/1.1\r\n\r\n", "400", upgrade.Options{}, upgrade.ErrOpening},
 		{"unconfigured", request, "403", upgrade.Options{}, upgrade.ErrOpening},
 		{"refused", request, "403", upgrade.Options{Accept: func(urex.Endpoint, upgrade.Request) (string, error) { return "", denied }}, denied},
+		{"busy", request, "403", upgrade.Options{Accept: func(urex.Endpoint, upgrade.Request) (string, error) { return "", busy }}, busy},
 		{"badSelection", request, "400", upgrade.Options{Accept: func(urex.Endpoint, upgrade.Request) (string, error) { return "other", nil }}, upgrade.ErrOpening},
 		{"oversize", request, "431", upgrade.Options{HeaderBytes: 32}, upgrade.ErrOpening},
 		{"version", strings.Replace(request, "Version: 13", "Version: 12", 1), "400", upgrade.Options{Accept: accept}, upgrade.ErrOpening},
@@ -231,9 +233,10 @@ func TestSendGuard(t *testing.T) {
 
 func TestRetireSplitWrite(t *testing.T) {
 	// The four-byte frame header pushes the last four payload bytes
-	// into a second record. Both cases write exactly the first record.
+	// into a second record. Each case writes exactly the first record.
 	const record = 8192
-	for _, stop := range []string{"revoke", "disconnect"} {
+	wrapped := errors.Join(urex.ErrPolicyGuard, iox.ErrMore)
+	for _, stop := range []string{"revoke", "wrapped", "disconnect"} {
 		t.Run(stop, func(t *testing.T) {
 			var conn urex.Conn
 			var released, revokeAt uint64
@@ -250,7 +253,11 @@ func TestRetireSplitWrite(t *testing.T) {
 			policy := policyFor(t, opts)
 			check := func(e urex.Endpoint, at urex.Frontier) error {
 				released = policy.Stats().ReleasedBlocks
-				return policy.Check(e, at)
+				err := policy.Check(e, at)
+				if stop == "wrapped" && err == urex.ErrPolicyGuard {
+					return wrapped
+				}
+				return err
 			}
 			var session upgrade.Session
 			var closed error
@@ -279,9 +286,12 @@ func TestRetireSplitWrite(t *testing.T) {
 				t.Fatal(err)
 			}
 			wantErr := urex.ErrPolicyGuard
-			if stop == "revoke" {
+			if stop != "disconnect" {
 				// Deny collection once the first record has succeeded.
 				revokeAt = policy.Stats().ReleasedBlocks + 1
+				if stop == "wrapped" {
+					wantErr = wrapped
+				}
 			} else {
 				// Close after admission of the suffix, before the next pump.
 				wantErr = urex.ErrClosed

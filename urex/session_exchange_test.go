@@ -12,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"code.hybscloud.com/cove"
 	"code.hybscloud.com/iox"
 	"code.hybscloud.com/kont"
 	"code.hybscloud.com/sess"
@@ -210,10 +209,9 @@ func TestSessionReceiptOverlap(t *testing.T) {
 				staged = edit{}
 			}
 			grant := true
-			allowed := cove.ExprAtom(func(v bool) bool { return v })
 			denied := errors.New("disclosure withheld")
 			flush := func() error {
-				if !cove.NeedExpr(grant, allowed) {
+				if !grant {
 					return denied
 				}
 				t.Helper()

@@ -10,6 +10,7 @@ import (
 	"fmt"
 
 	"code.hybscloud.com/cove"
+	"code.hybscloud.com/cove/step"
 	"code.hybscloud.com/iox"
 	"code.hybscloud.com/kont"
 	"code.hybscloud.com/sess"
@@ -90,11 +91,14 @@ type admission struct {
 	free, granted, fresh bool
 }
 
-var permitted = cove.ExprAtom(func(ok bool) bool { return ok })
+// A free turn can hold the edit while the caller waits for permission.
+func (a admission) canReserve() bool {
+	return a.turn == available && a.free && a.fresh
+}
 
-var canStart = cove.ExprAll(
-	cove.ExprPullback(permitted, func(a admission) bool { return a.granted }),
-	cove.ExprAtom(func(a admission) bool { return a.turn == available && a.free && a.fresh }),
+var canStart = cove.All(
+	admission.canReserve,
+	func(a admission) bool { return a.granted },
 )
 
 // This example keeps one previous result until the application takes it.
@@ -131,10 +135,11 @@ func (f *editTurn) try(e edit, deadline, cutoff int, granted bool) (bool, error)
 	a := admission{
 		turn:    x.turn,
 		free:    !f.receiving && f.ct == (zws.Ticket{}) && f.previous.key == 0,
-		granted: granted, fresh: e.id > x.key,
+		granted: granted,
+		fresh:   e.id > x.key,
 	}
 	if f.cbuf[0] == 0 {
-		if !a.free || !a.fresh || a.turn != available {
+		if !a.canReserve() {
 			return false, nil
 		}
 		f.cbuf = [2]byte{e.id, e.delta}
@@ -158,17 +163,16 @@ func (f *editTurn) try(e edit, deadline, cutoff int, granted bool) (bool, error)
 		f.withdraw()
 		return false, zws.ErrClosed
 	}
-	var view cove.SuspensionView[admission, editReply]
+	var view step.View[admission, editReply]
 	if f.typed {
-		var ok bool
-		view, ok = cove.CheckSuspensionExpr(a, f.k, canStart)
-		if !ok {
+		view = step.Observe(a, f.k)
+		if !view.PendingIf(canStart) {
 			return false, nil
 		}
 		if view.Op().(sess.Send[edit]).Value != e {
 			panic("changed send")
 		}
-	} else if !cove.NeedExpr(a, canStart) {
+	} else if !canStart(a) {
 		return false, nil
 	}
 	f.attempts++
@@ -199,8 +203,10 @@ func (f *editTurn) try(e edit, deadline, cutoff int, granted bool) (bool, error)
 
 func (f *editTurn) service(at int, stop bool) {
 	f.now = at
-	stop = stop || !f.client.Valid()
-	if f.cbuf[0] != 0 && (stop || at >= f.intentDeadline) {
+	core := f.client.Core()
+	stop = stop || core == nil
+	// Closing rules out a new send. A reply can still arrive until input ends.
+	if f.cbuf[0] != 0 && (stop || core.Phase() != zws.WsPhaseOpen || at >= f.intentDeadline) {
 		f.withdraw()
 	}
 	f.history = f.history.Step(observation{at: at, cancel: stop})
@@ -247,7 +253,7 @@ func (s *revisionWrite) stage(m zws.Message) bool {
 }
 
 func (s *revisionWrite) commit(granted, reserved bool) bool {
-	if s.staged.id == 0 || !reserved || !cove.NeedExpr(granted, permitted) {
+	if s.staged.id == 0 || !reserved || !granted {
 		return false
 	}
 	s.revision += s.staged.delta
@@ -266,7 +272,7 @@ type receiptCollector struct {
 
 // Retry the same committed value. The old ticket can outlive the work cell.
 func (s *revisionWrite) disclose(server wsurex.Session, granted bool, collector *receiptCollector) (bool, error) {
-	if s.held.id == 0 || collector.value.id != 0 || !cove.NeedExpr(granted, permitted) {
+	if s.held.id == 0 || collector.value.id != 0 || !granted {
 		return false, nil
 	}
 	value := s.held

@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"code.hybscloud.com/cove"
 	"code.hybscloud.com/iox"
 	"code.hybscloud.com/kont"
 	"code.hybscloud.com/sess"
@@ -63,19 +62,18 @@ type editClient struct {
 // Only nil transfers the message. A policy can return ErrMore without
 // admitting a command, even though takt would accept it as a dispatcher reply.
 func (c *editClient) admit(k *kont.Suspension[editReply], granted bool) (*kont.Suspension[editReply], bool, error) {
-	view, ok := cove.CheckSuspensionExpr(granted, k, cove.ExprAtom(func(g bool) bool { return g }))
-	if !ok {
+	if k == nil || !granted {
 		return k, false, nil
 	}
-	e := view.Op().(sess.Send[edit]).Value
+	e := k.Op().(sess.Send[edit]).Value
 	c.payload = [2]byte{e.id, e.delta}
 	ticket, err := c.session.Send(zws.OpBinary, c.payload[:])
 	if err != nil {
 		return k, true, err
 	}
 	c.ticket = ticket
-	_, next := view.Resume(struct{}{})
-	return next.Suspension, true, nil
+	_, next := k.Resume(struct{}{})
+	return next, true, nil
 }
 
 func (c *editClient) Dispatch(op kont.Operation) (kont.Resumed, error) {

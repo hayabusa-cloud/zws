@@ -66,7 +66,7 @@ func ExampleConn_Send() {
 
 	// When the transport becomes writable, continue from the same output.
 	fmt.Println(string(out.Bytes()))
-	if err := out.Advance(len(out.Bytes()), nil); err != nil {
+	if err := out.Settle(len(out.Bytes()), nil); err != nil {
 		panic(err)
 	}
 	result, _ = ticket.Observe()
@@ -78,6 +78,60 @@ func ExampleConn_Send() {
 	// 4 2 false
 	// llo
 	// 7 5 true
+}
+
+// A completed write occupies its command slot until the ticket is returned.
+func ExampleTicket_Return() {
+	c, err := zws.NewConn(zws.ServerRole, zws.Options{Commands: 1})
+	if err != nil {
+		panic(err)
+	}
+	// Simulate a transport that writes one complete frame at a time.
+	write := func(t zws.Ticket) {
+		out, err := c.NextOutput()
+		if err != nil {
+			panic(err)
+		}
+		if err := out.Accept(); err != nil {
+			panic(err)
+		}
+		if err := out.Advance(len(out.Bytes()), nil); err != nil {
+			panic(err)
+		}
+		r, _ := t.Observe()
+		if r.Err != nil {
+			panic(r.Err)
+		}
+		fmt.Printf("wrote %d payload bytes\n", r.Written)
+	}
+
+	first, err := c.Send(zws.OpText, []byte("first"))
+	if err != nil {
+		panic(err)
+	}
+	write(first)
+
+	payload := []byte("second")
+	second, err := c.Send(zws.OpText, payload)
+	if iox.IsWouldBlock(err) {
+		fmt.Println("queue full")
+		if err := first.Return(); err != nil {
+			panic(err)
+		}
+		// Only the second message needs a retry.
+		second, err = c.Send(zws.OpText, payload)
+	}
+	if err != nil {
+		panic(err)
+	}
+	write(second)
+	if err := second.Return(); err != nil {
+		panic(err)
+	}
+	// Output:
+	// wrote 5 payload bytes
+	// queue full
+	// wrote 6 payload bytes
 }
 
 // A deadline can close the connection while the transport still holds a frame.
@@ -115,7 +169,7 @@ func ExampleTicket_Observe() {
 	fmt.Printf("input released %t, write done %t\n", r.Released, r.Done)
 
 	// The transport releases the frame after writing the header and "he".
-	if err := out.Advance(4, io.ErrClosedPipe); err != nil {
+	if err := out.Settle(4, io.ErrClosedPipe); err != nil {
 		panic(err)
 	}
 	// Output:

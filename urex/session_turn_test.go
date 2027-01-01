@@ -7,14 +7,15 @@
 package urex_test
 
 import (
+	"testing"
+	"time"
+
 	"code.hybscloud.com/iox"
 	"code.hybscloud.com/kont"
 	"code.hybscloud.com/sess"
 	"code.hybscloud.com/zh2"
 	"code.hybscloud.com/zws"
 	wsurex "code.hybscloud.com/zws/urex"
-	"testing"
-	"time"
 )
 
 type editPair struct {
@@ -416,6 +417,55 @@ func TestSessionPendingIntent(t *testing.T) {
 			}
 		}
 		f.close()
+	}
+}
+
+func TestSessionCloseDuringEdit(t *testing.T) {
+	for _, typed := range []bool{true, false} {
+		f := newEditPair(typed)
+		change := edit{17, 3}
+		f.open()
+		if ok, err := f.try(change, 10, 20, false); ok || err != nil {
+			t.Fatal("expected to wait for permission", err)
+		}
+		k := f.k
+		f.service(0, false)
+		if f.cbuf[0] != change.id || f.k != k || typed && k == nil {
+			t.Fatal("lost pending send while open")
+		}
+		if err := f.client.Close(zws.CloseNormal, nil, time.Time{}); err != nil {
+			t.Fatal(err)
+		}
+		// The session is still live, but no grant can enable this send.
+		f.service(1, false)
+		if !f.client.Valid() {
+			t.Fatal("session went stale before the closing handshake")
+		}
+		if f.cbuf[0] != 0 || f.k != nil || f.attempts != 0 {
+			t.Fatalf("send after close: operand %v, pending %t, attempts %d", f.cbuf, f.k != nil, f.attempts)
+		}
+		if typed {
+			if _, _, ok := k.TryResume(struct{}{}); ok {
+				t.Fatal("withdrawn send remained usable")
+			}
+		}
+		f.pump()
+		if f.closes != 2 {
+			t.Fatal("incomplete close")
+		}
+
+		// After admission the reply can cross the client's Close on the wire.
+		f.open()
+		f.start(change, 10, 20)
+		if err := f.client.Close(zws.CloseNormal, nil, time.Time{}); err != nil {
+			t.Fatal(err)
+		}
+		f.service(1, false)
+		f.publish(f.held)
+		f.service(2, false)
+		if f.answers != 1 || f.history.Observe().Right.value != (editReply{17, 10}) || f.returns != 2 || f.closes != 2 {
+			t.Fatal("lost reply during close", f.cut())
+		}
 	}
 }
 

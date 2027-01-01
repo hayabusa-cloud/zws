@@ -234,6 +234,15 @@ func TestSplitOutputAndLocalClose(t *testing.T) {
 	if err := session.Close(1000, nil, time.Time{}); err != nil {
 		t.Fatal(err)
 	}
+	if !session.Valid() {
+		t.Fatal("session went stale before the peer replied")
+	}
+	if tk, err := session.Send(zws.OpText, nil); err != zws.ErrClosed || tk != (zws.Ticket{}) {
+		t.Fatalf("Send during close returned ticket %t, error %v", tk != (zws.Ticket{}), err)
+	}
+	if tk, err := session.Ping(nil); err != zws.ErrClosed || tk != (zws.Ticket{}) {
+		t.Fatalf("Ping during close returned ticket %t, error %v", tk != (zws.Ticket{}), err)
+	}
 	pollNative(t, func() bool { return !session.Core().Deadline().IsZero() }, rt)
 	write(t, c, frame(zws.OpClose, "\x03\xe8"))
 	_ = c.CloseWrite()

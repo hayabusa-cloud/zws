@@ -13,7 +13,6 @@ import (
 	"testing"
 	"time"
 
-	"code.hybscloud.com/cove"
 	"code.hybscloud.com/iox"
 	"code.hybscloud.com/kont"
 	"code.hybscloud.com/sess"
@@ -129,20 +128,14 @@ type requestWait struct {
 func (w *requestWait) start(t *testing.T, delta byte) {
 	t.Helper()
 	_, k := takt.Step(editRole(edit{17, delta}))
-	allow := cove.ExprAtom(func(x bool) bool { return x })
-	v, ok := cove.CheckSuspensionExpr(true, k, allow)
-	if !ok {
-		t.Fatal("guard")
-	}
-	req := v.Op().(sess.Send[edit]).Value
+	req := k.Op().(sess.Send[edit]).Value
 	tk, err := w.session.Send(zws.OpBinary, []byte{req.id, req.delta})
 	if err != nil {
 		t.Fatal(err)
 	}
 	w.ticket = tk
 	w.history = tempo.Both(localWrite(false), decision{key: req.id})
-	_, recv := v.Resume(struct{}{})
-	w.k = recv.Suspension
+	_, w.k = k.Resume(struct{}{})
 }
 
 func (w *requestWait) take(t *testing.T) decision {
