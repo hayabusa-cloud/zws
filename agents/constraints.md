@@ -43,15 +43,15 @@ Call [`NextOutput`](../engine_output.go) for a frame or ordered EOF. On `iox.Err
 
 1. Offer `out.Bytes()`. If `out.End()` is true, signal EOF after these bytes, even if the slice is empty. If the transport would block, retry this output when writable. Never repeat the [send](architecture.md#send-tickets).
 2. Call `out.Accept()` when the transport accepts the output. Keep bytes immutable until release.
-3. After release, report additional wire bytes with `out.Advance(n, err)`, including progress on error.
+3. After release, report the additional wire bytes once, including progress on error. Use `out.Advance(n, err)` for a write attempt. For a completed transport receipt, use `out.Settle(n, err)`. It treats every non-nil error as final, even one wrapping an `iox` signal.
 
-If the last Close byte is written while `out.End()` is true and EOF is still pending, report `out.Advance(n, iox.ErrMore)`. Keep the same output until the transport confirms EOF. Then call `out.Advance(0, nil)` on success or `out.Advance(0, err)` on failure.
+If the last Close byte is written while `out.End()` is true and EOF is still pending, report `out.Advance(n, iox.ErrMore)`. Keep the same output until the transport confirms EOF. Then call `out.Settle(0, err)` with the EOF result.
 
 | Transport result | Next action |
 |---|---|
 | Short write with `nil` | Continue from `out.Bytes()` on the same output. |
-| `iox.ErrWouldBlock` or `iox.ErrMore` | Keep the output even if the suffix is empty. Report the final result on it. Use `out.Advance(0, nil)` for final success with no further bytes. |
-| Terminal failure | `Advance` records the error and returns `nil`. Admission stops before `OnComplete`. For `Send` or `Ping`, inspect the ticket. `Conn.Err()` preserves the first close cause. |
+| `Advance` returns `iox.ErrWouldBlock` or `iox.ErrMore` | Keep the output even if the suffix is empty. Report the final result on it. Use `out.Settle(0, nil)` for final success with no further bytes. |
+| Terminal failure | Both methods return `nil` after recording the error. Admission stops before `OnComplete`. For `Send` or `Ping`, inspect the ticket. `Conn.Err()` preserves the first close cause. |
 
 ## Close and reuse
 

@@ -7,6 +7,7 @@
 package urex_test
 
 import (
+	"fmt"
 	"slices"
 	"strconv"
 	"strings"
@@ -120,6 +121,39 @@ func TestOpeningCapacityRestoredAfterRefusal(t *testing.T) {
 	}
 	if err := p.pump(); err != nil || rejected != wsurex.ErrOpening || !server.Valid() {
 		t.Fatalf("oversized selection with no free slot returned %v, refusal %v", err, rejected)
+	}
+}
+
+func TestOpeningRequestGuard(t *testing.T) {
+	var client wsurex.Session
+	var opens int
+	refusal := fmt.Errorf("request guard: %w", iox.ErrMore)
+	p := newPairWithParents(t, wsurex.Options{
+		Sessions: 1, OpenTimeout: time.Second,
+		OnOpen:      func(s wsurex.Session) { client = s; opens++ },
+		OnOpenError: func(_ zh2.StreamRef, err error) { t.Fatal(err) },
+	}, wsurex.Options{Accept: accept}, zh2.Options{Check: func(e zh2.Event) error {
+		if e.Frontier == zh2.RequestFrontier {
+			return refusal
+		}
+		return nil
+	}}, zh2.Options{})
+
+	if r, err := p.a.Open(p.client, request); r != (zh2.StreamRef{}) || err != refusal {
+		t.Fatalf("refused opening returned stream %v, error %v", r, err)
+	}
+	if state := p.a.Step(p.now, false); state.Ready || !state.Deadline.IsZero() {
+		t.Fatalf("refused opening scheduled work %+v", state)
+	}
+	// Restoring permission alone cannot submit a caller-owned request.
+	refusal = nil
+	p.now = p.now.Add(2 * time.Second)
+	if err := p.pump(); err != nil || opens != 0 {
+		t.Fatalf("before retry got %d opens, error %v", opens, err)
+	}
+	p.open(t)
+	if opens != 1 || !client.Valid() || client.Stream().ID() != 1 {
+		t.Fatalf("retry got %d opens on stream %d", opens, client.Stream().ID())
 	}
 }
 

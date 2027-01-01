@@ -572,6 +572,44 @@ func TestCoreOutputControlWithCompleteProgress(t *testing.T) {
 	}
 }
 
+func TestCoreOutputSettlement(t *testing.T) {
+	c := engine(t, zws.ServerRole, zws.Options{})
+	ticket, err := c.Send(zws.OpText, []byte("hello"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := c.NextOutput()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := out.Settle(4, nil); err != nil || string(out.Bytes()) != "llo" {
+		t.Fatal("short write", err, out.Bytes())
+	}
+	cause := fmt.Errorf("writer stopped: %w", iox.ErrWouldBlock)
+	if err := out.Settle(4, cause); err != zws.ErrTransition || c.Err() != nil {
+		t.Fatal("invalid count", err, c.Err())
+	}
+	if err := out.Advance(1, cause); err != cause {
+		t.Fatal("expected retry", err)
+	}
+	if r, ok := ticket.Observe(); !ok || r.Done || r.Written != 3 {
+		t.Fatal("pending", r)
+	}
+	if err := out.Settle(2, cause); err != nil || c.Err() != cause {
+		t.Fatal("final write", err, c.Err())
+	}
+	want := zws.Result{Done: true, Released: true, Written: 5, WireWritten: 7, Err: cause}
+	if r, ok := ticket.Observe(); !ok || r != want {
+		t.Fatalf("got %+v, want %+v", r, want)
+	}
+	if err := out.Settle(0, nil); err != zws.ErrStale {
+		t.Fatal("second settlement", err)
+	}
+	if err := ticket.Return(); err != nil || !c.Retired() {
+		t.Fatal("return", err)
+	}
+}
+
 func TestCoreClientEntropyAdmission(t *testing.T) {
 	ready := false
 	c := engine(t, zws.ClientRole, zws.Options{Commands: 1, Mask: func() ([4]byte, error) {
@@ -1170,7 +1208,7 @@ func TestCoreProvisionedAllocations(t *testing.T) {
 			if err := o.Advance(len(o.Bytes()), iox.ErrMore); err != iox.ErrMore {
 				panic("lost pending output")
 			}
-			if err := o.Advance(0, nil); err != nil {
+			if err := o.Settle(0, nil); err != nil {
 				panic(err)
 			}
 			if err := ticket.Return(); err != nil {

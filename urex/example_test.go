@@ -35,12 +35,17 @@ func serveEcho(ctx context.Context, addr string) error {
 			}
 			_, err := c.Send(m.Opcode, m.Payload)
 			if iox.IsWouldBlock(err) {
-				_ = c.Close(zws.CloseTryAgainLater, nil, time.Time{})
-			} else if err != nil {
+				err = c.Close(zws.CloseTryAgainLater, nil, time.Time{})
+			}
+			if err != nil {
 				c.Abort(err)
 			}
 		},
-		OnComplete: func(t zws.Ticket) { _ = t.Return() },
+		OnComplete: func(t zws.Ticket) {
+			if err := t.Return(); err != nil {
+				panic(err)
+			}
+		},
 	}
 	ws, err := wsurex.New(wsurex.Options{
 		Core: echo,

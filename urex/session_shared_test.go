@@ -7,14 +7,14 @@
 package urex_test
 
 import (
-	"code.hybscloud.com/cove"
+	"testing"
+	"time"
+
 	"code.hybscloud.com/iox"
 	"code.hybscloud.com/urex"
 	"code.hybscloud.com/zh2"
 	"code.hybscloud.com/zws"
 	wsurex "code.hybscloud.com/zws/urex"
-	"testing"
-	"time"
 )
 
 // A grant changes on the owner while both tunnels are idle. The server
@@ -72,7 +72,7 @@ func runSharedOwner(t *testing.T, separate bool, slots int) {
 				owed[i] = editReply{e.id, 7 + e.delta}
 				staged[i] = edit{}
 			}
-			if r := owed[i]; r.id != 0 && cove.NeedExpr(grant[i], permitted) {
+			if r := owed[i]; r.id != 0 && grant[i] {
 				tk, err := servers[i].Send(zws.OpBinary, []byte{r.id, r.revision})
 				if err != nil {
 					t.Fatal(err)

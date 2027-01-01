@@ -5,11 +5,12 @@ Run from the module root with Go 1.27 or later. Set `GOWORK=off` to use [go.mod]
 ## Portable core
 
 ```sh
-go test -count=1 -timeout=120s -v -run '^(ExampleNewConn|ExampleConn_Send|ExampleTicket_Observe)$' .
+go test -count=1 -timeout=120s -v -run '^(ExampleNewConn|ExampleConn_Send|ExampleTicket_Return|ExampleTicket_Observe)$' .
 go test -count=1 -timeout=120s -v -run '^TestCore(SendOwnershipAndProgress|OutputControlWithCompleteProgress|CloseWaitsForBothWireAndEnd|ClosePriorityAbortAndEOF)$' .
 ```
 
-- The [examples](../engine_example_test.go) deliver `hi` from split input. Four wire bytes of the `hello` frame cover the header and `he`. Resume at `llo`. In the timeout example, `OnClose` precedes the final write error.
+- The [examples](../engine_example_test.go) deliver `hi` from split input. Four wire bytes of the `hello` frame cover the header and `he`. Resume at `llo`.
+- In `ExampleTicket_Return`, the second send reports `queue full` until the first ticket is returned. In `ExampleTicket_Observe`, `OnClose` precedes the final write error.
 - The [output tests](../engine_test.go) check that clearing the source after `Send` preserves the frame. If the last byte comes with `iox.ErrMore` or `iox.ErrWouldBlock`, the ticket stays pending until the [final result](constraints.md#write-output).
 - When Close and EOF share an output, writing the last byte leaves `End()` true until the transport confirms EOF. A held ticket or outstanding output prevents reuse.
 
@@ -30,35 +31,39 @@ Use Linux and the [Go compiler with atomix intrinsics selected by CI](../.github
 Run the [edit exchange](architecture.md#application-exchanges) without a listener.
 
 ```sh
-go test -count=1 -timeout=120s -v -run '^(ExampleSession_Send|TestEditAdmission|TestSessionReceiptOverlap|TestSessionTurn|TestReceiptCommandFailure)$' ./urex
+go test -count=1 -timeout=120s -v -run '^(ExampleSession_Send|TestEditAdmission|TestSessionReceiptOverlap|TestSessionTurn|TestSessionCloseDuringEdit|TestReceiptCommandFailure)$' ./urex
 ```
 
 - The example expects `17 10` and `18 15`. A [blocked send](../urex/session_exchange_test.go) keeps the same suspension. In `early-return`, the client returns the ticket before reply 17. In `late-driver`, reply 17 arrives while the ticket is pending.
 - A [reply at the deadline](../urex/session_turn_test.go) arrives too late. In `TestReceiptCommandFailure`, the server keeps revision 10 and the original receipt after the write fails.
+- In `TestSessionCloseDuringEdit`, closing withdraws a send waiting for permission. A reply to an edit sent before Close still reaches the client.
 
 ### HTTP/2 tunnels
 
 ```sh
 go test -count=1 -timeout=120s -v -run '^TestNative(BothRolesAndMandatoryLifecycle|RoleReopen|RoleSharedOwner)$' ./urex
-go test -count=1 -timeout=120s -v -run '^Test(BindingBlockedResponseAndOpeningDeadline|OpeningDuringPeerShutdown|SessionResponseWake|SessionAutomaticControlMask)$' ./urex
+go test -count=1 -timeout=120s -v -run '^Test(OpeningRequestGuard|BindingBlockedResponseAndOpeningDeadline|OpeningDuringPeerShutdown|SessionResponseWake|SessionAutomaticControlMask|SessionTerminalWriteSignal)$' ./urex
 ```
 
 - On [loopback](../urex/native_test.go), the peers negotiate `chat`, transfer 300 payload bytes and close. With [one session slot](../urex/session_native_test.go), reopening immediately after ticket return blocks. The next slot release wakes the retry in either driver order.
 - [Two sessions](../urex/session_shared_test.go) use the same request ID. One reply waits for permission while the other reply and an ordinary GET complete. Wake the application driver when permission changes.
-- A [pending response](../urex/binding_test.go) keeps its deadline when the guard switches from `iox.ErrWouldBlock` to `iox.ErrMore`. Each opening calls `Accept` once, including when the deadline expires with `zws.ErrDeadline`.
+- On the client, a [request guard](../urex/opening_test.go) returning a wrapped `iox.ErrMore` leaves no timer running. Once permission returns, only an explicit retry opens a stream.
+- On the server, a [pending response](../urex/binding_test.go) keeps its deadline when the guard switches from `iox.ErrWouldBlock` to `iox.ErrMore`. Each opening calls `Accept` once, including when the deadline expires with `zws.ErrDeadline`.
 - In [manual service](../urex/driver_test.go), a send from `OnOpen` after a response retry sets `Ready`. A blocked Pong resumes when masking entropy returns.
+- In `TestSessionTerminalWriteSignal`, the parent closes during a DATA write. The ticket stays pending until release, then reports the exact byte counts and parent error. The connection keeps `zws.ErrAbnormal`.
 - After [GOAWAY](../urex/goaway_test.go), `queued` and `peer-reset` both report `zws.ErrAbnormal`. Only the latter opened the new session on the server.
 
 ### HTTP/1.1 Upgrade
 
 ```sh
 go test -count=1 -timeout=120s -v ./examples/echo
-go test -count=1 -timeout=120s -v -run '^Test(ColdOpeningAndReuse|OpeningExpiresWithinTurn|RetireSplitWrite)$' ./upgrade
+go test -count=1 -timeout=120s -v -run '^Test(ColdOpeningAndReuse|OpeningExpiresWithinTurn|RejectedOpening|RetireSplitWrite)$' ./upgrade
 ```
 
 - The [echo tests](../examples/echo/main_linux_test.go) check the bound Host, path, Origin, 4 KiB limit, ticket reuse and normal close. With one full slot, the example sends Close 1013 and returns the canceled ticket.
 - On [reconnect](../upgrade/native_test.go), the old handle stays stale. In [`TestOpeningExpiresWithinTurn/publication`](../upgrade/ownership_test.go), the peer receives 101 but the server reports `zws.ErrDeadline` without `OnOpen`.
-- In `TestRetireSplitWrite`, both cases report 8,192 wire bytes and 8,188 payload bytes. The ticket distinguishes policy refusal from disconnect even though `OnClose` reports `zws.ErrAbnormal` in both.
+- In `TestRejectedOpening/busy`, the server sends 403 and `OnOpenError` receives the original refusal, including the wrapped `iox.ErrWouldBlock`.
+- In `TestRetireSplitWrite`, the ticket reports 8,192 wire bytes and 8,188 payload bytes. It preserves the policy error or disconnect cause even when `OnClose` reports `zws.ErrAbnormal`.
 
 ## Contributor checks
 

@@ -75,8 +75,10 @@ func (s Session) lookup() *session {
 	return x
 }
 
-// Valid reports whether the session is live. An open session becomes stale
-// as soon as input ends without a peer Close, even before OnClose runs.
+// Valid reports whether the session is live. A closing session can remain
+// valid even though [Session.Send] and [Session.Ping] reject new commands.
+// An open session becomes stale as soon as input ends without a peer Close,
+// even before OnClose runs.
 func (s Session) Valid() bool { return s.lookup() != nil }
 
 // Send admits one text or binary message under [zws.Conn.Send]'s contract.

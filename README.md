@@ -92,12 +92,17 @@ echo := zws.Options{
 		}
 		_, err := c.Send(m.Opcode, m.Payload)
 		if iox.IsWouldBlock(err) {
-			_ = c.Close(zws.CloseTryAgainLater, nil, time.Time{})
-		} else if err != nil {
+			err = c.Close(zws.CloseTryAgainLater, nil, time.Time{})
+		}
+		if err != nil {
 			c.Abort(err)
 		}
 	},
-	OnComplete: func(t zws.Ticket) { _ = t.Return() },
+	OnComplete: func(t zws.Ticket) {
+		if err := t.Return(); err != nil {
+			panic(err)
+		}
+	},
 }
 ws, err := wsurex.New(wsurex.Options{
 	Core: echo,
@@ -205,8 +210,9 @@ Set `zh2.Options.OnReady` before calling `ws.Wrap`. To request the tunnel as soo
 
 To defer the request or allow a retry, capture `endpoint, ok := h2.Endpoint(conn)` before returning. If `ok` is true, save the endpoint for a later call to `ws.OpenEndpoint(endpoint, headers)` on the same event loop.
 
-- A `nil` error means the request is queued. The returned HTTP/2 stream is waiting for a response. If the opening fails, `OnOpenError` reports the cause, including `zws.ErrDeadline` on timeout.
-- On `iox.ErrWouldBlock`, keep the endpoint and headers. When the event loop wakes, recheck permissions and the deadline before retrying outside the callback.
+- A `nil` error means CONNECT is queued. The mounted client starts `OpenTimeout` and waits for a response. `OnOpenError` reports any subsequent opening failure, including `zws.ErrDeadline` on timeout.
+- On `iox.ErrWouldBlock`, keep the endpoint and headers. When the event loop wakes, recheck permission and your application deadline before retrying outside the callback.
+- If `zh2.Options.Check` returns `iox.ErrMore`, keep the request and [retry it explicitly](agents/architecture.md#opening-a-tunnel) when the guard allows it.
 
 If all session slots were busy, the next slot release triggers `Core.Wake` when configured. A single wake can cover several requests and reserves no slot. HTTP/2 and application policy changes need their own wake signals.
 
@@ -233,8 +239,9 @@ A successful `Session.Send` or `Ping` queues one command and returns a ticket fo
 | Call result | Next step |
 |---|---|
 | `nil` error | `Result.Released` is already true. You can reuse your own buffer. Sending again would duplicate the command. |
-| `iox.ErrWouldBlock` | Keep the payload and retry once the cause clears. If the queue is full, returning a completed ticket frees a slot. |
+| `iox.ErrWouldBlock` | Keep the payload and retry when the cause clears. If the queue is full, [returning a completed ticket](engine_example_test.go) frees a slot. |
 | `iox.ErrMore` | Follow the retry policy of the callback that returned the signal. |
+| `zws.ErrClosed` | Stop retrying on this session. During the closing handshake, `Session.Valid()` can still be true. |
 | Any other error | Handle the error before deciding whether to retry. |
 
 ### Track the local write
@@ -249,7 +256,7 @@ If the transport still holds a frame, `OnComplete` can run after `OnClose`. In [
 
 A client can receive a reply before it gets confirmation of the local write. The [edit example](urex/example_session_test.go) sends two edits over one WebSocket. Each follows a `sess` protocol that pairs a request with its reply. The server returns revision 10 for request 17 and revision 15 for request 18.
 
-`takt.Step` runs each exchange up to the send. If the queue is full, the client keeps the same `kont` suspension and payload. It rechecks permission with `cove` before retrying. After `Send` succeeds, it records the ticket and request ID, then resumes the suspension exactly once.
+`takt.Step` runs each exchange up to the send. Before each attempt, the client uses `cove` to check that it can start a new exchange and has permission to send. If the queue is full, it keeps the same `kont` suspension, payload and deadline. Once `Send` succeeds, the client records the ticket and request ID, then resumes the suspension exactly once.
 
 `tempo.Both` tracks the local write and the matching reply independently. This client has one command slot. Before sending the second edit, it must return the first ticket and process the reply.
 
@@ -308,13 +315,13 @@ After `Send`, call `NextOutput`. When the transport takes the output, call `Acce
 
 In [`ExampleConn_Send`](engine_example_test.go), the transport writes the two-byte header and `he` from `hello` before blocking. The ticket records four wire bytes, two of them payload. When the transport is writable again, `Output.Bytes()` on the same output returns just `llo`.
 
-Both `iox.ErrWouldBlock` and `iox.ErrMore` keep the output active even if all bytes have been written. Report the final result on that same output.
+With `Advance`, both `iox.ErrWouldBlock` and `iox.ErrMore` keep the output active even after the last byte. If the transport gives you a completed write receipt, use `Settle(n, err)` instead. It treats every non-nil error as final.
 
 After sending Close, allow Pong frames until the peer sends Close. When `Output.End()` is true, end the local side of the stream even if the output is empty. For empty output, call `Advance(0, nil)` once the transport confirms EOF.
 
 ## Further reading
 
-[Specification](spec/README.md) · [Contributor guide](agents/INDEX.md) · [Verification](agents/verification.md) · [Benchmarks](BENCHMARKS.md)
+[Specification](spec/README.md) · [Caller guide](agents/INDEX.md) · [Verification](agents/verification.md) · [Benchmarks](BENCHMARKS.md)
 
 ## License
 

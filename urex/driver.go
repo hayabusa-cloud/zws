@@ -175,7 +175,7 @@ func (b *Binding) settle(s *session, now time.Time) {
 			}
 		}
 	}
-	// Mark the slot before Advance can run callbacks. No callback runs
+	// Mark the slot before Settle can run callbacks. No callback runs
 	// between this mark and Observe. The mounted driver retains its own wakes.
 	if b.parent == nil {
 		s.visited = false
@@ -187,7 +187,7 @@ func (b *Binding) settle(s *session, now time.Time) {
 			if s.core.Phase() == zws.WsPhaseClosing && s.out.End() && r.Err == nil {
 				s.core.Tick(b.closeTime(now))
 			}
-			_ = s.out.Advance(r.Written, r.Err)
+			_ = s.out.Settle(r.Written, r.Err)
 			_ = s.outputTicket.Return()
 			b.tickets.remove(s.outputTicket, s.outputLink())
 			s.outputTicket = zh2.Ticket{}
@@ -258,7 +258,7 @@ func (b *Binding) retire(s *session) bool {
 		return false
 	}
 	if out, err := s.core.NextOutput(); err == nil {
-		_ = out.Advance(0, zws.ErrClosed)
+		_ = out.Settle(0, zws.ErrClosed)
 	}
 	if s.opening != (zh2.Ticket{}) || !s.core.Retired() {
 		return false
@@ -286,7 +286,7 @@ func (b *Binding) write(s *session) bool {
 			b.fail(s, err)
 			// No parent ticket will report this refusal. Settle the exposed
 			// frame with its original error and no additional bytes.
-			_ = out.Advance(0, err)
+			_ = out.Settle(0, err)
 			return false
 		}
 		return true

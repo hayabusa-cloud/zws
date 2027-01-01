@@ -92,12 +92,17 @@ echo := zws.Options{
 		}
 		_, err := c.Send(m.Opcode, m.Payload)
 		if iox.IsWouldBlock(err) {
-			_ = c.Close(zws.CloseTryAgainLater, nil, time.Time{})
-		} else if err != nil {
+			err = c.Close(zws.CloseTryAgainLater, nil, time.Time{})
+		}
+		if err != nil {
 			c.Abort(err)
 		}
 	},
-	OnComplete: func(t zws.Ticket) { _ = t.Return() },
+	OnComplete: func(t zws.Ticket) {
+		if err := t.Return(); err != nil {
+			panic(err)
+		}
+	},
 }
 ws, err := wsurex.New(wsurex.Options{
 	Core: echo,
@@ -205,8 +210,9 @@ headers := []zh2.Header{
 
 後で要求を送る場合や再試行に備える場合は、コールバックから戻る前に `endpoint, ok := h2.Endpoint(conn)` を実行します。`ok` が真なら、エンドポイントを保存しておき、後で同じイベントループから `ws.OpenEndpoint(endpoint, headers)` を呼びます。
 
-- エラーが `nil` ならリクエストはキューに入り、返された HTTP/2 ストリームは応答待ちの状態です。接続に失敗すると `OnOpenError` に原因が通知されます。タイムアウトの場合は `zws.ErrDeadline` です。
-- `iox.ErrWouldBlock` が返ったら、エンドポイントとヘッダーを保持します。イベントループが再開したら権限と期限を再確認し、コールバックの外で再試行します。
+- エラーが `nil` なら CONNECT はキューに入っています。ランタイムに組み込んだクライアントはこの時点で `OpenTimeout` の計測を開始し、応答を待ちます。その後の接続失敗は `OnOpenError` に通知されます。タイムアウトの場合は `zws.ErrDeadline` です。
+- `iox.ErrWouldBlock` が返ったら、エンドポイントとヘッダーを保持します。イベントループが再開したら権限とアプリケーション側の期限を再確認し、コールバックの外で再試行します。
+- `zh2.Options.Check` が `iox.ErrMore` を返したら、リクエストを保持します。送信が許可されたら、[クライアント側で再試行](agents/architecture.md#opening-a-tunnel)します。
 
 セッション枠がすべて埋まっていた場合は、次に枠が空いたときに、設定しておいた `Core.Wake` が呼ばれます。1 回の通知が複数のリクエストに対応することがあり、枠の予約は行われません。HTTP/2 の状態やアプリケーションのポリシーが変わった場合は、それぞれの側から通知が必要です。
 
@@ -233,8 +239,9 @@ headers := []zh2.Header{
 | 呼び出し結果 | 次の操作 |
 |---|---|
 | エラーが `nil` | `Result.Released` はすでに真なので、送信元のバッファーはすぐに再利用できます。再送するとコマンドが重複します。 |
-| `iox.ErrWouldBlock` | データを保持し、送信できる状態になったら再試行します。キューが満杯の場合は、完了済みのチケットを返却すると空きができます。 |
+| `iox.ErrWouldBlock` | データを保持し、送信できる状態になったら再試行します。キューが満杯の場合は、[完了済みのチケットを返却する](engine_example_test.go)と空きができます。 |
 | `iox.ErrMore` | この値を返したコールバックの規約に従って再試行します。 |
+| `zws.ErrClosed` | このセッションでの再試行をやめます。終了ハンドシェイク中も `Session.Valid()` が真を返すことがあります。 |
 | その他のエラー | 原因に対処してから再試行するかどうかを決めます。 |
 
 ### ローカル書き込みの進捗を確認する
@@ -249,7 +256,7 @@ headers := []zh2.Header{
 
 クライアントは、ローカルの書き込み完了通知よりも先にサーバーからの応答を受け取ることがあります。[編集リクエストの例](urex/example_session_test.go)では、1 つの WebSocket で 2 回の編集を依頼します。各編集はリクエストと応答を対応付ける `sess` のプロトコルに従います。サーバーはリクエスト 17 にリビジョン 10、リクエスト 18 にリビジョン 15 を返します。
 
-`takt.Step` で各やり取りを送信操作まで進めます。キューが満杯なら、クライアントは `kont` の中断状態と送信データを保持し、再試行の前に `cove` で権限を確認します。`Send` が成功すると、チケットとリクエスト ID を記録してから、中断した処理を一度だけ再開します。
+`takt.Step` で各やり取りを送信操作まで進めます。送信を試みるたびに、クライアントは `cove` を使って次のやり取りを開始できるか、送信権限があるかを確認します。キューが満杯なら、`kont` の中断状態、送信データ、期限を保持します。`Send` が成功すると、チケットとリクエスト ID を記録してから、中断した処理を一度だけ再開します。
 
 `tempo.Both` でローカルの書き込みと対応する応答を個別に追跡します。この例ではクライアントのコマンド枠は 1 つです。2 件目の編集を依頼するには、1 件目のチケットを返却し、対応する応答を処理する必要があります。
 
@@ -308,13 +315,13 @@ for _, input := range [][]byte{
 
 [`ExampleConn_Send`](engine_example_test.go) では、トランスポートが 2 バイトのヘッダーと `hello` の先頭の `he` を書き込んだところで、書き込みが一時停止します。チケットには、書き込んだ計 4 バイトのうち 2 バイトがペイロードだと記録されます。再び書き込めるようになると、同じ出力の `Output.Bytes()` は残りの `llo` だけを返します。
 
-すべてのバイトを書き込んでいても、`iox.ErrWouldBlock` または `iox.ErrMore` が返った場合は出力が引き続き有効です。最終結果も同じ出力に報告してください。
+`Advance` に `iox.ErrWouldBlock` または `iox.ErrMore` を渡すと、最後のバイトを書き込んだ後も出力は有効です。トランスポートから書き込みの確定結果を受け取った場合は、代わりに `Settle(n, err)` を使います。nil 以外のエラーはすべて書き込みの失敗として確定します。
 
 Close の送信後も、相手から Close を受け取るまでは Pong を送信できる状態を保ちます。`Output.End()` が真なら、出力が空でもストリームの送信側を終了します。空の場合はトランスポートが EOF を確認した後に `Advance(0, nil)` を呼び出します。
 
 ## 関連資料
 
-[仕様](spec/README.md) · [開発ガイド](agents/INDEX.md) · [検証](agents/verification.md) · [ベンチマーク](BENCHMARKS.md)
+[仕様](spec/README.md) · [利用ガイド](agents/INDEX.md) · [検証](agents/verification.md) · [ベンチマーク](BENCHMARKS.md)
 
 ## ライセンス
 

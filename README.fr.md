@@ -92,12 +92,17 @@ echo := zws.Options{
 		}
 		_, err := c.Send(m.Opcode, m.Payload)
 		if iox.IsWouldBlock(err) {
-			_ = c.Close(zws.CloseTryAgainLater, nil, time.Time{})
-		} else if err != nil {
+			err = c.Close(zws.CloseTryAgainLater, nil, time.Time{})
+		}
+		if err != nil {
 			c.Abort(err)
 		}
 	},
-	OnComplete: func(t zws.Ticket) { _ = t.Return() },
+	OnComplete: func(t zws.Ticket) {
+		if err := t.Return(); err != nil {
+			panic(err)
+		}
+	},
 }
 ws, err := wsurex.New(wsurex.Options{
 	Core: echo,
@@ -205,8 +210,9 @@ Définissez `zh2.Options.OnReady` avant d’appeler `ws.Wrap`. Pour demander l�
 
 Pour différer la demande ou pouvoir la renouveler, exécutez `endpoint, ok := h2.Endpoint(conn)` avant de quitter la fonction de rappel. Si `ok` est vrai, conservez cette référence pour appeler `ws.OpenEndpoint(endpoint, headers)` plus tard sur la même boucle d’événements.
 
-- Si l’erreur vaut `nil`, la requête est en file d’attente et le flux HTTP/2 renvoyé attend une réponse. En cas d’échec, `OnOpenError` en indique la cause. Si le délai a expiré, cette fonction reçoit `zws.ErrDeadline`.
-- Si l’appel renvoie `iox.ErrWouldBlock`, conservez la référence et les en-têtes. Au réveil de la boucle, vérifiez à nouveau les autorisations et l’échéance avant de réessayer en dehors de la fonction de rappel.
+- Si l’erreur vaut `nil`, la requête CONNECT est en file d’attente. Le client intégré au moteur d’exécution démarre le temporisateur `OpenTimeout` et attend la réponse. Si l’ouverture échoue ensuite, `OnOpenError` en indique la cause. À l’expiration du délai, cette fonction reçoit `zws.ErrDeadline`.
+- Si l’appel renvoie `iox.ErrWouldBlock`, conservez la référence et les en-têtes. Au réveil de la boucle, vérifiez à nouveau les autorisations et l’échéance fixée par l’application avant de réessayer en dehors de la fonction de rappel.
+- Si `zh2.Options.Check` renvoie `iox.ErrMore`, conservez la requête. Une fois l’envoi autorisé, [le client doit relancer la requête](agents/architecture.md#opening-a-tunnel).
 
 Si tous les emplacements de session étaient occupés et que vous avez défini `Core.Wake`, l’adaptateur appelle cette fonction dès qu’une place se libère. Un seul réveil peut concerner plusieurs demandes et ne réserve aucune place. Les changements d’état de HTTP/2 et de politique applicative nécessitent leurs propres signaux de réveil.
 
@@ -233,8 +239,9 @@ En cas de succès, `Session.Send` et `Ping` mettent la commande en file d’atte
 | Résultat de l’appel | Étape suivante |
 |---|---|
 | Erreur `nil` | `Result.Released` est déjà vrai. Vous pouvez réutiliser votre propre tampon. Un nouvel envoi dupliquerait la commande. |
-| `iox.ErrWouldBlock` | Conservez les données et réessayez dès que le blocage est levé. Si la file est pleine, rendre un ticket terminé libère une place. |
+| `iox.ErrWouldBlock` | Conservez les données et réessayez dès que le blocage est levé. Si la file est pleine, [rendre un ticket terminé](engine_example_test.go) libère une place. |
 | `iox.ErrMore` | Suivez les règles de reprise de la fonction qui a renvoyé ce signal. |
+| `zws.ErrClosed` | Ne réessayez plus sur cette session. Pendant la fermeture, `Session.Valid()` peut encore renvoyer vrai. |
 | Toute autre erreur | Traitez la cause avant de décider s’il faut réessayer. |
 
 ### Suivre l’écriture locale
@@ -249,7 +256,7 @@ Si le transport détient encore une trame, `OnComplete` peut s’exécuter aprè
 
 Le client peut recevoir une réponse avant la confirmation de l’écriture locale. Dans l’[exemple d’édition](urex/example_session_test.go), il envoie deux modifications sur un même WebSocket. Pour chacune, un protocole `sess` associe la requête à sa réponse. Le serveur renvoie la révision 10 pour la requête 17 et la révision 15 pour la requête 18.
 
-`takt.Step` exécute chaque échange jusqu’à l’envoi. Si la file est pleine, le client conserve la même suspension de `kont` et les données à envoyer. Il vérifie à nouveau les autorisations avec `cove` avant de réessayer. Lorsque `Send` réussit, il enregistre le ticket et l’identifiant de la requête, puis reprend une seule fois le calcul suspendu.
+`takt.Step` exécute chaque échange jusqu’à l’envoi. Avant chaque tentative, le client vérifie avec `cove` qu’il peut commencer un nouvel échange et qu’il a l’autorisation d’envoyer le message. Si la file est pleine, il conserve la même suspension de `kont`, les données à envoyer et l’échéance initiale. Lorsque `Send` réussit, il enregistre le ticket et l’identifiant de la requête, puis reprend une seule fois le calcul suspendu.
 
 `tempo.Both` suit séparément l’écriture locale et la réponse correspondante. Ce client ne dispose que d’un seul emplacement de commande. Avant d’envoyer la seconde modification, il doit rendre le premier ticket et traiter la réponse.
 
@@ -308,13 +315,13 @@ Après `Send`, obtenez la sortie suivante avec `NextOutput`. Appelez `Accept` qu
 
 Dans [`ExampleConn_Send`](engine_example_test.go), le transport écrit les deux octets de l’en-tête et les lettres `he` de `hello` avant de se bloquer. Le ticket indique quatre octets écrits, dont deux de charge utile. À la reprise, `Output.Bytes()` sur la même sortie ne renvoie plus que `llo`.
 
-Même si tous les octets ont été écrits, `iox.ErrWouldBlock` et `iox.ErrMore` maintiennent la sortie active. Signalez le résultat final sur cette même sortie.
+Avec `Advance`, `iox.ErrWouldBlock` et `iox.ErrMore` maintiennent la sortie active même après le dernier octet. Si le transport vous transmet le résultat définitif de l’écriture, utilisez plutôt `Settle(n, err)`. Cette méthode traite toute erreur non nulle comme définitive.
 
 Après l’envoi de Close, gardez la sortie disponible pour les trames Pong jusqu’à réception du Close de l’autre partie. Si `Output.End()` vaut vrai, fermez le flux en émission même si la sortie est vide. Pour une sortie vide, appelez `Advance(0, nil)` lorsque le transport confirme la fin du flux.
 
 ## Pour aller plus loin
 
-[Spécification](spec/README.md) · [Guide de contribution](agents/INDEX.md) · [Vérification](agents/verification.md) · [Mesures de performance](BENCHMARKS.md)
+[Spécification](spec/README.md) · [Guide d’utilisation](agents/INDEX.md) · [Vérification](agents/verification.md) · [Mesures de performance](BENCHMARKS.md)
 
 ## Licence
 

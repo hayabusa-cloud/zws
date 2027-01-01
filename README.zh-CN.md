@@ -92,12 +92,17 @@ echo := zws.Options{
 		}
 		_, err := c.Send(m.Opcode, m.Payload)
 		if iox.IsWouldBlock(err) {
-			_ = c.Close(zws.CloseTryAgainLater, nil, time.Time{})
-		} else if err != nil {
+			err = c.Close(zws.CloseTryAgainLater, nil, time.Time{})
+		}
+		if err != nil {
 			c.Abort(err)
 		}
 	},
-	OnComplete: func(t zws.Ticket) { _ = t.Return() },
+	OnComplete: func(t zws.Ticket) {
+		if err := t.Return(); err != nil {
+			panic(err)
+		}
+	},
 }
 ws, err := wsurex.New(wsurex.Options{
 	Core: echo,
@@ -205,8 +210,9 @@ headers := []zh2.Header{
 
 若要推迟或重试请求，请在回调返回前执行 `endpoint, ok := h2.Endpoint(conn)`。若 `ok` 为真，保存该端点，稍后在同一事件循环中调用 `ws.OpenEndpoint(endpoint, headers)`。
 
-- 错误为 `nil` 表示请求已入队，返回的 HTTP/2 流正在等待响应。若握手失败，`OnOpenError` 会报告原因，超时则报告 `zws.ErrDeadline`。
-- 若返回 `iox.ErrWouldBlock`，请保留端点和请求头。事件循环被唤醒后，先重新检查权限和截止时间，然后在回调之外重试。
+- 错误为 `nil` 表示 CONNECT 已入队。挂载到运行时的客户端此时启动 `OpenTimeout` 并等待响应。若后续握手失败，`OnOpenError` 会报告原因，超时则报告 `zws.ErrDeadline`。
+- 若返回 `iox.ErrWouldBlock`，请保留端点和请求头。事件循环被唤醒后，先重新检查权限和应用设定的截止时间，然后在回调外重试。
+- 若 `zh2.Options.Check` 返回 `iox.ErrMore`，请保留请求。待策略允许后，由[客户端主动重试](agents/architecture.md#opening-a-tunnel)。
 
 若请求因会话槽位不足而暂时无法提交，下次释放槽位时会调用已配置的 `Core.Wake`。一次唤醒可对应多个请求，不会为任何请求预留槽位。HTTP/2 层和应用策略发生变化时，需要分别发出唤醒信号。
 
@@ -233,8 +239,9 @@ headers := []zh2.Header{
 | 调用结果 | 后续操作 |
 |---|---|
 | 错误为 `nil` | `Result.Released` 已为真，可以立即复用自己的缓冲区。此时重试会重复提交命令。 |
-| `iox.ErrWouldBlock` | 保留载荷，等阻塞原因消除后重试。如果队列已满，归还一张已完成的凭证即可腾出一个槽位。 |
+| `iox.ErrWouldBlock` | 保留载荷，等阻塞原因消除后重试。如果队列已满，[归还一张已完成的凭证](engine_example_test.go)即可腾出一个槽位。 |
 | `iox.ErrMore` | 按照返回此信号的回调所约定的方式重试。 |
+| `zws.ErrClosed` | 停止在此会话上重试。关闭握手期间，`Session.Valid()` 仍可能返回真。 |
 | 其他错误 | 先处理错误原因，再决定是否重试。 |
 
 ### 跟踪本地写入进度
@@ -249,7 +256,7 @@ headers := []zh2.Header{
 
 客户端可能先收到服务器的应答，随后才收到本地写入完成通知。[编辑示例](urex/example_session_test.go)通过同一个 WebSocket 发送两次修改，每次都遵循将请求与应答配对的 `sess` 协议。服务器对请求 17 返回修订号 10，对请求 18 返回修订号 15。
 
-`takt.Step` 将每次交互推进到发送操作。若队列已满，客户端会保留原来的 `kont` 挂起点和待发送的数据，并在重试前用 `cove` 复查权限。`Send` 成功后，客户端先记录凭证和请求 ID，再恢复挂起的计算。每个挂起点只恢复一次。
+`takt.Step` 将每次交互推进到发送操作。每次尝试前，客户端都用 `cove` 检查能否开始新一轮交互以及是否有发送权限。若队列已满，客户端会保留原来的 `kont` 挂起点、待发送的数据和截止时间。`Send` 成功后，客户端先记录凭证和请求 ID，再恢复挂起的计算。每个挂起点只恢复一次。
 
 `tempo.Both` 分别跟踪本地写入和匹配的应答。示例中的客户端只有一个命令槽位。发送第二次修改前，必须先归还第一条命令的凭证并处理对应的应答。
 
@@ -308,13 +315,13 @@ for _, input := range [][]byte{
 
 在 [`ExampleConn_Send`](engine_example_test.go) 中，传输层写完两字节帧头和 `hello` 中的 `he` 后暂时无法继续写入。凭证记录已写入四个字节，其中两个是载荷。恢复可写时，原输出的 `Output.Bytes()` 只返回剩余的 `llo`。
 
-即使所有字节都已写完，`iox.ErrWouldBlock` 和 `iox.ErrMore` 也会让该输出保持有效。请在同一输出上报告最终结果。
+向 `Advance` 传入 `iox.ErrWouldBlock` 或 `iox.ErrMore` 时，即使最后一个字节已经写完，输出仍然有效。如果传输层已返回写入的最终结果，请改用 `Settle(n, err)`。它会将任何非空错误视为写入失败。
 
 发送 Close 后，在收到对端的 Close 前，仍要允许发送 Pong。若 `Output.End()` 为真，即使输出为空也要结束本地发送方向。对于空输出，待传输层确认 EOF 后调用 `Advance(0, nil)`。
 
 ## 延伸阅读
 
-[规范](spec/README.md) · [贡献指南](agents/INDEX.md) · [验证](agents/verification.md) · [基准测试](BENCHMARKS.md)
+[规范](spec/README.md) · [调用指南](agents/INDEX.md) · [验证](agents/verification.md) · [基准测试](BENCHMARKS.md)
 
 ## 许可证
 

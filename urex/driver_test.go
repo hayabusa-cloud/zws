@@ -393,6 +393,63 @@ func TestSessionDataRefusalAfterPrefix(t *testing.T) {
 	}
 }
 
+func TestSessionTerminalWriteSignal(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		cause   error
+		written int
+	}{
+		{"partial", iox.ErrMore, 4},
+		{"complete", errors.Join(errors.New("parent closed"), iox.ErrWouldBlock), 7},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var server wsurex.Session
+			p := newPair(t, wsurex.Options{}, wsurex.Options{
+				Sessions: 1, Accept: accept,
+				OnOpen: func(s wsurex.Session) { server = s },
+			}, zh2.Options{})
+			p.open(t)
+			core := server.Core()
+			sent, err := server.Send(zws.OpText, []byte("hello"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			p.b.Step(p.now, false)
+			out, err := p.server.NextOutput()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ready, err := out.Ready(); !ready || err != nil {
+				t.Fatal("ready", ready, err)
+			}
+			if err := out.Accept(); err != nil {
+				t.Fatal(err)
+			}
+			// The parent closes while the transport still holds the DATA.
+			p.server.Abort(tc.cause)
+			p.server.NotifyClosed()
+			p.b.Step(p.now, false)
+			if r, ok := sent.Observe(); !ok || r.Done || core.Err() != zws.ErrAbnormal {
+				t.Fatal("before release", r, core.Err())
+			}
+			if err := out.Advance(zh2.FrameSize(tc.written), nil); err != tc.cause {
+				t.Fatal("parent write", err)
+			}
+			p.b.Step(p.now, false)
+			want := zws.Result{Done: true, Released: true, WireWritten: tc.written, Written: tc.written - 2, Err: tc.cause}
+			if r, ok := sent.Observe(); !ok || r != want || core.Err() != zws.ErrAbnormal {
+				t.Fatalf("after release: got %+v, want %+v, connection error %v", r, want, core.Err())
+			}
+			if err := sent.Return(); err != nil {
+				t.Fatal(err)
+			}
+			if state := p.b.Step(p.now, true); !state.Retired || !core.Retired() {
+				t.Fatal("retire", state)
+			}
+		})
+	}
+}
+
 func TestSessionAutomaticControlMask(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -605,6 +662,12 @@ func TestSessionOrderlyParentEnd(t *testing.T) {
 			flushParent(t, p.server, p.client)
 			if !c.Valid() || cc.Phase() != zws.WsPhaseClosing {
 				t.Fatal("peer Close with END_STREAM revoked the client before its final DATA")
+			}
+			if tk, err := c.Send(zws.OpText, nil); err != zws.ErrClosed || tk != (zws.Ticket{}) {
+				t.Fatalf("Send during close returned ticket %t, error %v", tk != (zws.Ticket{}), err)
+			}
+			if tk, err := c.Ping(nil); err != zws.ErrClosed || tk != (zws.Ticket{}) {
+				t.Fatalf("Ping during close returned ticket %t, error %v", tk != (zws.Ticket{}), err)
 			}
 			step()
 			flushParent(t, p.client, p.server)

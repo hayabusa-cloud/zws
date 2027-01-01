@@ -101,7 +101,7 @@ func (b *Binding) service(s *resident, now time.Time, stopping bool) {
 	if s.ending && s.outputEOF && s.output != (zws.Output{}) {
 		// The native owner can finalize immediately after its second end.
 		// This last local settlement needs no new transport permission.
-		_ = s.output.Advance(0, nil)
+		_ = s.output.Settle(0, nil)
 		s.output = zws.Output{}
 	}
 	if s.receipt != (urex.Receipt{}) {
@@ -299,7 +299,7 @@ func (b *Binding) advance(s *resident, r urex.SendResult) {
 		b.endOutput(s)
 		return
 	}
-	_ = s.output.Advance(r.Written, r.Err)
+	_ = s.output.Settle(r.Written, r.Err)
 	if len(s.output.Bytes()) == 0 {
 		s.output = zws.Output{}
 	}
@@ -317,7 +317,8 @@ func (b *Binding) retire(s *resident) bool {
 	if cause == nil && s.published {
 		cause = s.core.Err()
 	}
-	if cause == nil || iox.IsSemantic(cause) {
+	// Retirement is final even when the cause wraps an iox retry signal.
+	if cause == nil {
 		cause = zws.ErrClosed
 	}
 	if s.published {
@@ -340,13 +341,13 @@ func (b *Binding) retire(s *resident) bool {
 			if err == nil {
 				err = cause
 			}
-			_ = s.output.Advance(r.Written, err)
+			_ = s.output.Settle(r.Written, err)
 			s.output = zws.Output{}
 		}
 	}
 	if s.published {
 		if s.output != (zws.Output{}) {
-			_ = s.output.Advance(0, cause)
+			_ = s.output.Settle(0, cause)
 			s.output = zws.Output{}
 		}
 		return s.core.Retired()
