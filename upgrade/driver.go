@@ -94,8 +94,7 @@ func (b *Binding) service(s *resident, now time.Time, stopping bool) {
 		if s.core.Phase() == zws.WsPhaseClosed {
 			return
 		}
-	} else if !now.Before(s.deadline) {
-		s.failure = zws.ErrDeadline
+	} else if s.expireOpening(now) {
 		return
 	}
 	if s.ending && s.outputEOF && s.output != (zws.Output{}) {
@@ -170,17 +169,26 @@ func (b *Binding) consume(s *resident, n int) {
 	}
 }
 
-// Only a released, successful 101 can publish. A cutoff wins a simultaneous
-// receipt even if the driver started its sweep before the deadline.
+// The deadline can pass during a permission check or callback. Use a fresh
+// clock reading before Accept, each response attempt and publication.
+func (s *resident) expireOpening(now time.Time) bool {
+	if now.Before(s.deadline) {
+		return false
+	}
+	s.failure = zws.ErrDeadline
+	return true
+}
+
 func (b *Binding) finishOpening(s *resident, err error) {
-	if err == nil {
-		err = s.rejection
-	}
-	if err == nil && !time.Now().Before(s.deadline) {
-		err = zws.ErrDeadline
-	}
 	if err != nil {
 		s.failure = err
+		return
+	}
+	if s.expireOpening(time.Now()) {
+		return
+	}
+	if s.rejection != nil {
+		s.failure = s.rejection
 		return
 	}
 	s.published = true
@@ -209,6 +217,9 @@ func (b *Binding) opening(s *resident) {
 			if b.opts.Accept == nil {
 				status = handshake.Forbidden
 			} else {
+				if s.expireOpening(time.Now()) {
+					return
+				}
 				name, s.rejection = b.opts.Accept(s.endpoint, s.opening.Request)
 				if s.rejection != nil {
 					status = handshake.Forbidden
@@ -222,11 +233,7 @@ func (b *Binding) opening(s *resident) {
 	}
 	// Keep the immutable decision across pressure. A retry rechecks authority
 	// and the original deadline without invoking Accept a second time.
-	if !b.permit(s) {
-		return
-	}
-	if !time.Now().Before(s.deadline) {
-		s.failure = zws.ErrDeadline
+	if !b.permit(s) || s.expireOpening(time.Now()) {
 		return
 	}
 	b.send(s, s.response)

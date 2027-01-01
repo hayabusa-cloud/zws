@@ -44,7 +44,8 @@ Runtime shutdown forces cleanup. The binding invalidates handles before cleanup 
 Call `upgrade.New`, use the runtime options returned by `ws.Configure` and mount `ws.Middleware()(handler)` once. The [dedicated server](../upgrade/example_test.go) accepts only inbound WebSocket openings. The default header budget is 16 KiB.
 
 - Inspect `Request.Host`, `Target` (including the raw query), `Origin` and any credentials in `Accept`. Use `Request.Offers` to check a subprotocol. If the response blocks, the driver keeps the decision and rechecks transport permission and the deadline on retry.
-- The opening timer starts when the binding receives the endpoint. The driver waits for the 101 write and buffer release and checks the deadline again. Even if the peer received 101, a late result gives `zws.ErrDeadline` through `OnOpenError`. Early EOF while 101 is pending gives `zws.ErrAbnormal`.
+- The opening timer starts when the binding receives the endpoint. The driver checks the deadline before calling `Accept`, before each response attempt and after a successful write releases its buffer. A late result gives `zws.ErrDeadline` through `OnOpenError`, even if the peer received 101 or 403. Early EOF while 101 is pending gives `zws.ErrAbnormal`.
+- An error from `Accept` refuses the opening. Record it there if you need the original reason. A timeout, a failed policy check or a disconnect can determine the error delivered to `OnOpenError`.
 - For custom policy, supply both `Policy` and its `Check` method. Match resident capacity to `Sessions` and budget for both an input loan and an output record. After returning application-held credit, call `ws.Wake()` on the owner. [Shared capacity tests](../upgrade/scheduling_test.go)
 
 ### Disconnect and reconnect

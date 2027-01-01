@@ -57,12 +57,13 @@ go test -count=1 -timeout=120s -v -run '^Test(OpeningRequestGuard|BindingBlocked
 
 ```sh
 go test -count=1 -timeout=120s -v ./examples/echo
-go test -count=1 -timeout=120s -v -run '^Test(ColdOpeningAndReuse|OpeningExpiresWithinTurn|RejectedOpening|RetireSplitWrite)$' ./upgrade
+go test -count=1 -timeout=120s -v -run '^Test(ColdOpeningAndReuse|OpeningExpiresWithinTurn|RejectedOpening|PolicyDenialAfterRefusal|RetireSplitWrite)$' ./upgrade
 ```
 
 - The [echo tests](../examples/echo/main_linux_test.go) check the bound Host, path, Origin, 4 KiB limit, ticket reuse and normal close. With one full slot, the example sends Close 1013 and returns the canceled ticket.
-- On [reconnect](../upgrade/native_test.go), the old handle stays stale. In [`TestOpeningExpiresWithinTurn/publication`](../upgrade/ownership_test.go), the peer receives 101 but the server reports `zws.ErrDeadline` without `OnOpen`.
-- In `TestRejectedOpening/busy`, the server sends 403 and `OnOpenError` receives the original refusal, including the wrapped `iox.ErrWouldBlock`.
+- On [reconnect](../upgrade/native_test.go), the old handle stays stale.
+- In [`TestOpeningExpiresWithinTurn`](../upgrade/ownership_test.go), `beforeAccept` skips `Accept` and `decision` calls it once. Neither sends a response. The peer receives 101 in `publication` and 403 in `refusal`. All four cases report `zws.ErrDeadline` without calling `OnOpen`.
+- In `TestRejectedOpening/busy`, `OnOpenError` receives the original refusal wrapping `iox.ErrWouldBlock`. In `TestPolicyDenialAfterRefusal`, the peer receives the same 403, but policy denies resumption before the driver collects the write result. The callback receives `urex.ErrPolicyGuard`.
 - In `TestRetireSplitWrite`, the ticket reports 8,192 wire bytes and 8,188 payload bytes. It preserves the policy error or disconnect cause even when `OnClose` reports `zws.ErrAbnormal`.
 
 ## Contributor checks
