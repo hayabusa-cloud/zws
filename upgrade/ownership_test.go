@@ -104,6 +104,49 @@ func TestRejectedOpening(t *testing.T) {
 	}
 }
 
+const forbidden = "HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+
+func TestPolicyDenialAfterRefusal(t *testing.T) {
+	denied := errors.Join(errors.New("access denied"), iox.ErrWouldBlock)
+	var released bool
+	opts := budget(1, 1)
+	opts.Observations = 16
+	opts.Rules = []urex.PolicyRule[struct{}]{{
+		At:    urex.ResumeFrontier,
+		Check: func(urex.PolicyView[struct{}]) bool { return !released },
+	}}
+	p := policyFor(t, opts)
+	var cause error
+	var decisions, callbacks int
+	rt, _, addr := server(t, upgrade.Options{
+		Policy: p,
+		Check: func(e urex.Endpoint, at urex.Frontier) error {
+			// Deny the driver's first resume after the transport releases the 403.
+			released = p.Stats().ReleasedBlocks != 0
+			return p.Check(e, at)
+		},
+		Accept: func(urex.Endpoint, upgrade.Request) (string, error) {
+			decisions++
+			return "", denied
+		},
+		OnOpen: func(upgrade.Session) { t.Fatal("published refused opening") },
+		OnOpenError: func(_ urex.Endpoint, err error) {
+			callbacks++
+			cause = err
+		},
+	})
+	c := dial(t, addr)
+	write(t, c, request)
+	pollNative(t, func() bool { return callbacks != 0 && p.Stats().Residents == 0 }, rt)
+	read(t, c, forbidden)
+	if decisions != 1 || callbacks != 1 || cause != urex.ErrPolicyGuard {
+		t.Fatalf("decisions %d, callbacks %d, cause %v", decisions, callbacks, cause)
+	}
+	if used := p.Stats().Used; used != (urex.Resources{}) {
+		t.Fatalf("resources after refusal %+v", used)
+	}
+}
+
 func allow(t *testing.T) *urex.Policy[struct{}] {
 	return guarded(t, urex.ResumeFrontier, func(urex.PolicyView[struct{}]) bool { return true })
 }
@@ -672,46 +715,64 @@ func TestOpeningDeadlineAfterAdmission(t *testing.T) {
 	}
 }
 
-// A pause inside either callback puts the deadline between the start of
-// the driver turn and the decision to send or publish.
+// Expiry before and during Accept both leave the wire empty. Count the
+// decisions to distinguish the two cases.
 func TestOpeningExpiresWithinTurn(t *testing.T) {
 	const limit = 100 * time.Millisecond
-	for _, phase := range []string{"decision", "publication"} {
-		t.Run(phase, func(t *testing.T) {
+	for _, tc := range []struct {
+		phase     string
+		decisions int
+		wire      string
+	}{
+		{"beforeAccept", 0, ""},
+		{"decision", 1, ""},
+		{"publication", 1, response},
+		{"refusal", 1, forbidden},
+	} {
+		t.Run(tc.phase, func(t *testing.T) {
 			opts := budget(1, 1)
 			opts.Observations = 16
 			p := policyFor(t, opts)
 			var cause error
 			var paused bool
+			var decisions, callbacks int
 			rt, _, addr := server(t, upgrade.Options{
 				Policy: p, OpenTimeout: limit,
 				Check: func(e urex.Endpoint, at urex.Frontier) error {
-					if phase == "publication" && !paused && p.Stats().ReleasedBlocks != 0 {
+					if !paused && (tc.phase == "beforeAccept" || p.Stats().ReleasedBlocks != 0) {
 						paused = true
 						time.Sleep(limit)
 					}
 					return p.Check(e, at)
 				},
 				Accept: func(e urex.Endpoint, r upgrade.Request) (string, error) {
-					if phase == "decision" {
+					decisions++
+					switch tc.phase {
+					case "decision":
 						paused = true
 						time.Sleep(limit)
+					case "refusal":
+						return "", errors.New("access denied")
 					}
 					return accept(e, r)
 				},
-				OnOpen:      func(upgrade.Session) { t.Fatal("published after timeout") },
-				OnOpenError: func(_ urex.Endpoint, err error) { cause = err },
+				OnOpen: func(upgrade.Session) { t.Fatal("published after timeout") },
+				OnOpenError: func(_ urex.Endpoint, err error) {
+					callbacks++
+					cause = err
+				},
 			})
 			c := dial(t, addr)
 			write(t, c, request)
-			pollNative(t, func() bool { return cause != nil && p.Stats().Residents == 0 }, rt)
+			pollNative(t, func() bool { return callbacks != 0 && p.Stats().Residents == 0 }, rt)
 			if !paused || cause != zws.ErrDeadline || p.Stats().Used != (urex.Resources{}) {
 				t.Fatal(paused, cause, p.Stats())
 			}
-			if phase == "publication" {
-				read(t, c, response)
-			} else if data, err := io.ReadAll(c); err != nil || len(data) != 0 {
-				t.Fatalf("late decision sent %q, %v", data, err)
+			if decisions != tc.decisions || callbacks != 1 {
+				t.Errorf("Accept calls %d, want %d, OnOpenError calls %d, want 1", decisions, tc.decisions, callbacks)
+			}
+			if data, err := io.ReadAll(c); err != nil || string(data) != tc.wire {
+				t.Fatalf("read %q, %v, want %q", data, err, tc.wire)
 			}
 		})
 	}

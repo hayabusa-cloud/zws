@@ -33,22 +33,29 @@ type Request = handshake.Request
 // CloseTimeout starts when the driver first sees a closing session without
 // a deadline. The first deadline stays in effect.
 //
-// Accept runs once per valid opening with up to 64 distinct subprotocol
-// offers. Check Host, Target, Origin and any credentials before
-// returning an offered subprotocol (at most 1,024 bytes)
-// or the empty string. A nil Accept or a returned error refuses the request.
-// After a successful refusal write, OnOpenError receives the error returned
-// by Accept, even if it wraps an iox retry signal. Accept must not reenter
-// the owner. No extension is negotiated.
+// Accept runs at most once, after validation and a fresh deadline check.
+// A request may offer up to 64 distinct subprotocols.
+// Check Host, Target, Origin and any credentials before returning
+// an offered subprotocol (at most 1,024 bytes) or the empty string.
+// A nil Accept or a returned error refuses the request. Accept must not
+// reenter the owner. No extension is negotiated.
 //
 // OnOpen runs after the local 101 write succeeds and releases its storage.
 // OnOpenError reports opening failures after urex admits the endpoint.
+// After a successful response write, the driver checks the opening deadline
+// again. A late result gives [zws.ErrDeadline], even if the peer received
+// the response. For an on-time 403, OnOpenError receives the original Accept
+// error, even if it wraps an iox retry signal. A nil Accept gives [ErrOpening].
+//
+// If the driver's policy check fails before collection, OnOpenError
+// receives the policy error. A disconnect without a known cause reports
+// [zws.ErrAbnormal], including during shutdown.
 // If input ends while a 101 response is pending, OnOpenError reports
 // [zws.ErrAbnormal] and the binding skips OnOpen.
 // If all session slots are occupied, the driver reports [zws.ErrClosed]
 // even if the transport has since closed. The runtime handles connections
 // refused by its admission policy before they reach this binding.
-// A transport loss without a known cause reports [zws.ErrAbnormal].
+//
 // Core callbacks follow [zws.Options]. A send ticket reports the write's
 // byte counts and error even if OnClose reports a different cause.
 // Supply both Policy and its Check method to use custom admission and
