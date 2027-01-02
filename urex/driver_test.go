@@ -295,15 +295,16 @@ func TestSessionResponseCloseTimeout(t *testing.T) {
 		t.Fatal("first response still holds the command", state, opens)
 	}
 	flushParent(t, p.server, p.client)
-	if state := p.b.Step(p.now, false); !state.Ready || opens != 2 {
-		t.Fatal("missing turn for Close", state, opens)
+	due := p.now.Add(limit)
+	if state := p.b.Step(p.now, false); !state.Ready || !state.Deadline.Equal(due) || opens != 2 {
+		t.Fatal("Close from OnOpen", state, opens)
 	}
-	// The close timer must run while the second response holds the command.
-	next := p.b.Step(p.now, false)
-	if next.Ready || !next.Deadline.Equal(p.now.Add(limit)) {
+	// The response still holds the command. A later turn cannot extend Close.
+	next := p.b.Step(p.now.Add(time.Second), false)
+	if next.Ready || !next.Deadline.Equal(due) || closes != 0 {
 		t.Fatal("close deadline", next)
 	}
-	p.b.Step(next.Deadline, false)
+	p.b.Step(due, false)
 	if cause != zws.ErrDeadline || closes != 1 || opens != 2 || !first.Valid() {
 		t.Fatal("timeout", cause, closes, opens, first.Valid())
 	}

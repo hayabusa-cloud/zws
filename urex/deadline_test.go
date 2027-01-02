@@ -20,7 +20,9 @@ import (
 
 func TestNativeLateOpeningResponse(t *testing.T) {
 	const limit = 250 * time.Millisecond
-	sr, _ := native(t, wsurex.Options{Sessions: 1, Accept: accept}, nil)
+	// The server can receive the reset and the next CONNECT in one turn,
+	// before it retires the first session.
+	sr, _ := native(t, wsurex.Options{Sessions: 2, Accept: accept}, nil)
 	var delayed bool
 	parent := h2urex.Options{Residents: 1}
 	parent.Core.Check = func(e zh2.Event) error {
@@ -55,17 +57,68 @@ func TestNativeLateOpeningResponse(t *testing.T) {
 		t.Fatalf("delayed %v, opened %d, failed %d, cause %v", delayed, opened, failed, cause)
 	}
 
-	// The next stream can use the same endpoint and single session slot.
+	// The client can reuse its endpoint and only session slot.
 	e, ok := cr.Endpoint(conn)
 	if !ok {
 		t.Fatal("timeout closed the parent")
 	}
+	cause = nil
 	if _, err := binding.OpenEndpoint(e, request); err != nil {
 		t.Fatal(err)
 	}
 	pollNative(t, func() bool { return opened+failed > 1 }, cr, sr)
 	if opened != 1 || failed != 1 {
-		t.Fatalf("after retry opened %d, failed %d", opened, failed)
+		t.Fatalf("after retry opened %d, failed %d, cause %v", opened, failed, cause)
+	}
+}
+
+func TestNativeExpiredResponseBeforeRetry(t *testing.T) {
+	const limit = 100 * time.Millisecond
+	var blocked, delayed bool
+	app, err := urex.NewDriver(urex.DriverOptions{Step: func(_ time.Time, stop bool) urex.DriverState {
+		if !stop && blocked {
+			// The round starts on time, but the WebSocket driver runs later.
+			time.Sleep(limit)
+			delayed = true
+		}
+		return urex.DriverState{Retired: stop}
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent := roleParent(1)
+	parent.Core.Check = func(e zh2.Event) error {
+		if e.Frontier != zh2.SendHeadersFrontier {
+			return nil
+		}
+		if delayed {
+			t.Error("retried response after the opening deadline")
+			return zh2.ErrDraining
+		}
+		blocked = true
+		return iox.ErrWouldBlock
+	}
+	var cause error
+	sr, server := nativeWithDriver(t, wsurex.Options{
+		Sessions: 1, Accept: accept, OpenTimeout: limit,
+		OnOpenError: func(_ zh2.StreamRef, err error) { cause = err },
+	}, parent, nil, app, true)
+	var clientErr error
+	cr, _ := native(t, wsurex.Options{
+		Sessions:    1,
+		OnOpenError: func(_ zh2.StreamRef, err error) { clientErr = err },
+	}, openSession(t))
+	if _, err := cr.Connect("tcp4", listen(t, sr)); err != nil {
+		t.Fatal(err)
+	}
+	pollNative(t, func() bool { return blocked }, cr, sr)
+	if err := app.Wake(); err != nil {
+		t.Fatal(err)
+	}
+	server.Wake()
+	pollNative(t, func() bool { return clientErr != nil }, cr, sr)
+	if !delayed || cause != zws.ErrDeadline || clientErr != zws.ErrAbnormal {
+		t.Fatalf("delayed %v, server error %v, client error %v", delayed, cause, clientErr)
 	}
 }
 

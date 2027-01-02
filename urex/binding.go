@@ -37,6 +37,7 @@ import (
 // OpenTimeout and CloseTimeout default to five seconds each.
 // A mounted client starts OpenTimeout when HTTP/2 admits the request.
 // A mounted server starts the timer when its response first blocks.
+// It checks the deadline before each retry and again before calling OnOpen.
 // On [iox.ErrWouldBlock] or [iox.ErrMore] from response admission, the
 // server keeps the selection and deadline. Call [Binding.Wake] when an
 // external guard permits the response, or schedule [Binding.Step] manually.
