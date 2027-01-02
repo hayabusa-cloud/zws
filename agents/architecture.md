@@ -79,7 +79,9 @@ Only a `nil` error queues CONNECT. Handle refusals at the call site. `OnOpenErro
 
 On a mounted client, `OpenTimeout` starts when HTTP/2 queues CONNECT. Use an application deadline to bound [retries before that point](../urex/opening_test.go).
 
-On a mounted server, `OpenTimeout` starts when the HTTP/2 response first blocks. If the response guard returns `iox.ErrWouldBlock` or `iox.ErrMore`, the binding keeps the selected subprotocol and the original deadline. When permission changes, call `ws.Wake()` or schedule a [manual step](#manual-service). The retry checks permission again without repeating `Accept`. At the deadline the opening fails with `zws.ErrDeadline`.
+On a mounted server, `OpenTimeout` starts when the HTTP/2 response first blocks. If the response guard returns `iox.ErrWouldBlock` or `iox.ErrMore`, the binding keeps the selected subprotocol and the original deadline. When permission changes, call `ws.Wake()` or schedule a [manual step](#manual-service). A retry checks permission again without repeating `Accept`.
+
+The mounted server checks the clock before retrying and again before calling `OnOpen`. If the deadline has arrived, `OnOpenError` receives `zws.ErrDeadline`. An expired retry skips the response guard entirely.
 
 The server resets refused streams and reports `OnOpenError`, even when all slots are busy.
 

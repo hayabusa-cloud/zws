@@ -151,6 +151,8 @@ return urex.ListenAndServe(ctx, "tcp4", addr, handler, cfg)
 
 Inicie el servicio con `serveEcho(ctx, "127.0.0.1:8080")`. La llamada a `urex.ListenAndServe` ejecuta el bucle de eventos.
 
+El servidor inicia el temporizador `OpenTimeout` en cuanto tiene que aplazar el envío de la respuesta HTTP/2. Conserva la decisión de `Accept` y comprueba el plazo original antes de cada reintento y antes de invocar `OnOpen`.
+
 ## Aceptar una solicitud de Upgrade de HTTP/1.1
 
 Un navegador puede solicitar un WebSocket antes de establecer una conexión HTTP/2. El [ejemplo de Upgrade](upgrade/example_test.go) ofrece el mismo servicio de eco en un segundo puerto. Defina `echo` en la función que inicia el servicio y páselo como argumento con las mismas opciones del ejemplo anterior.
@@ -182,7 +184,9 @@ return urex.ListenAndServe(ctx, "tcp4", addr, handler, cfg)
 
 Inicie el segundo servicio con `serveUpgrade(ctx, "127.0.0.1:8081", echo)`. Configure el proxy para que conserve la cabecera `Host: example.com` al reenviar las solicitudes a esta dirección local. El manejador comprueba el host, el destino de la solicitud y el origen.
 
-El servidor invoca `Accept` una vez por cada solicitud válida. Los campos de la solicitud son de solo lectura y solo están disponibles durante la llamada. Si el servidor no puede escribir de inmediato, guarda la respuesta y reintenta la escritura sin repetir las comprobaciones.
+El servidor invoca `Accept` como máximo una vez por solicitud válida. Si ya ha vencido el plazo de apertura, omite la llamada. Los campos de la solicitud son de solo lectura y solo están disponibles durante la llamada.
+
+Si no puede escribir de inmediato, el servidor conserva la respuesta preparada. Antes de cada reintento, vuelve a comprobar que el transporte permite el envío y que el plazo original sigue vigente.
 
 ## Abrir un túnel HTTP/2 hacia otro servicio
 

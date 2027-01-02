@@ -151,6 +151,8 @@ return urex.ListenAndServe(ctx, "tcp4", addr, handler, cfg)
 
 Start the listener with `serveEcho(ctx, "127.0.0.1:8080")`. The call to `urex.ListenAndServe` runs the event loop.
 
+The server starts `OpenTimeout` when the HTTP/2 response first blocks. It keeps the `Accept` decision and checks the original deadline before each retry and before calling `OnOpen`.
+
 ## Accept an HTTP/1.1 Upgrade
 
 A browser can request a WebSocket before it has an HTTP/2 connection. The [Upgrade example](upgrade/example_test.go) serves the same echo endpoint on a second port. Define `echo` in the caller using the same options as above and pass it to the listener.
@@ -182,7 +184,9 @@ return urex.ListenAndServe(ctx, "tcp4", addr, handler, cfg)
 
 Start the second listener with `serveUpgrade(ctx, "127.0.0.1:8081", echo)`. Have the proxy preserve `Host: example.com` when forwarding to the loopback address. The handler checks the host, request target and Origin.
 
-The server calls `Accept` once per valid request. The request fields are read-only and valid only during the call. If the response write would block, the server retains the response and retries the write without repeating the checks.
+The server calls `Accept` at most once per valid request. It skips the call if the opening deadline has passed. Request fields are read-only and valid only during the call.
+
+If the write would block, the server keeps the prepared response. Before each retry, it rechecks transport permission and the original deadline.
 
 ## Open an HTTP/2 tunnel to another service
 

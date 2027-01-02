@@ -41,15 +41,17 @@ go test -count=1 -timeout=120s -v -run '^(ExampleSession_Send|TestEditAdmission|
 ### HTTP/2 tunnels
 
 ```sh
-go test -count=1 -timeout=120s -v -run '^TestNative(BothRolesAndMandatoryLifecycle|RoleReopen|RoleSharedOwner)$' ./urex
-go test -count=1 -timeout=120s -v -run '^Test(OpeningRequestGuard|BindingBlockedResponseAndOpeningDeadline|OpeningDuringPeerShutdown|SessionResponseWake|SessionAutomaticControlMask|SessionTerminalWriteSignal)$' ./urex
+go test -count=1 -timeout=120s -v -run '^TestNative(BothRolesAndMandatoryLifecycle|RoleReopen|RoleSharedOwner|ExpiredResponseBeforeRetry|LateResponseRetry)$' ./urex
+go test -count=1 -timeout=120s -v -run '^Test(OpeningRequestGuard|BindingBlockedResponseAndOpeningDeadline|OpeningDuringPeerShutdown|SessionResponseWake|SessionResponseCloseTimeout|SessionAutomaticControlMask|SessionTerminalWriteSignal)$' ./urex
 ```
 
 - On [loopback](../urex/native_test.go), the peers negotiate `chat`, transfer 300 payload bytes and close. With [one session slot](../urex/session_native_test.go), reopening immediately after ticket return blocks. The next slot release wakes the retry in either driver order.
 - [Two sessions](../urex/session_shared_test.go) use the same request ID. One reply waits for permission while the other reply and an ordinary GET complete. Wake the application driver when permission changes.
 - On the client, a [request guard](../urex/opening_test.go) returning a wrapped `iox.ErrMore` leaves no timer running. Once permission returns, only an explicit retry opens a stream.
 - On the server, a [pending response](../urex/binding_test.go) keeps its deadline when the guard switches from `iox.ErrWouldBlock` to `iox.ErrMore`. Each opening calls `Accept` once, including when the deadline expires with `zws.ErrDeadline`.
-- In [manual service](../urex/driver_test.go), a send from `OnOpen` after a response retry sets `Ready`. A blocked Pong resumes when masking entropy returns.
+- The [retry tests](../urex/deadline_test.go) cover expiry before and during response admission. In the first case the server skips the guard. In the second it collects the accepted response ticket. Both report `zws.ErrDeadline` without calling `OnOpen`.
+- In [manual service](../urex/driver_test.go), a send from `OnOpen` after a response retry sets `Ready`. If `OnOpen` calls `Close`, the same step reports the close deadline even when the response still holds the only command slot.
+- A blocked Pong resumes when masking entropy returns.
 - In `TestSessionTerminalWriteSignal`, the parent closes during a DATA write. The ticket stays pending until release, then reports the exact byte counts and parent error. The connection keeps `zws.ErrAbnormal`.
 - After [GOAWAY](../urex/goaway_test.go), `queued` and `peer-reset` both report `zws.ErrAbnormal`. Only the latter opened the new session on the server.
 

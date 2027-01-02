@@ -185,7 +185,7 @@ func (b *Binding) settle(s *session, now time.Time) {
 		if r, ok := s.outputTicket.Observe(); ok && r.Done && r.Released {
 			// Advancing the final DATA can complete the close handshake.
 			if s.core.Phase() == zws.WsPhaseClosing && s.out.End() && r.Err == nil {
-				s.core.Tick(b.closeTime(now))
+				s.core.Tick(b.decisionTime(now))
 			}
 			_ = s.out.Settle(r.Written, r.Err)
 			_ = s.outputTicket.Return()
@@ -200,10 +200,20 @@ func (b *Binding) retryOpening(s *session, now time.Time) {
 	if s.deadline.IsZero() {
 		s.deadline = now.Add(b.opts.OpenTimeout)
 	}
+	// Check before the send guard can reject an already expired opening.
+	retry := s.phase == serverPending
+	if retry {
+		now = b.decisionTime(now)
+	}
 	if !now.Before(s.deadline) {
 		b.fail(s, zws.ErrDeadline)
-	} else if s.phase == serverPending {
+	} else if retry {
 		b.respond(s)
+		// The response used this visit's command. Close from OnOpen
+		// still starts its timer during this visit.
+		if s.core.Phase() == zws.WsPhaseClosing {
+			b.tickClose(s, now)
+		}
 	}
 }
 
@@ -225,26 +235,30 @@ func (b *Binding) read(s *session, now time.Time, state *urex.DriverState) {
 			state.Ready = true
 		}
 	}
-	end := s.atInputEnd()
 	if s.core.Phase() == zws.WsPhaseClosing {
-		arm := s.core.Deadline().IsZero()
-		if arm || end {
-			now = b.closeTime(now)
-		}
-		if arm {
-			s.core.SetDeadline(now.Add(b.opts.CloseTimeout))
-		}
-		s.core.Tick(now)
+		b.tickClose(s, now)
 	}
-	if end {
+	if s.atInputEnd() {
 		s.core.InputEnd()
 		s.inputEnd = false
 	}
 }
 
-// A mounted turn can start before Close is requested or cross the deadline
-// before settlement. A manual owner supplies one sample for the whole turn.
-func (b *Binding) closeTime(now time.Time) time.Time {
+func (b *Binding) tickClose(s *session, now time.Time) {
+	if s.core.Deadline().IsZero() {
+		s.core.SetDeadline(b.decisionTime(now).Add(b.opts.CloseTimeout))
+		return
+	}
+	if s.atInputEnd() {
+		// Ordered EOF can complete the handshake.
+		now = b.decisionTime(now)
+	}
+	s.core.Tick(now)
+}
+
+// Mounted drivers share the round's start time. Earlier work can consume
+// the remaining interval. A manual owner supplies one time for the turn.
+func (b *Binding) decisionTime(now time.Time) time.Time {
 	if b.parent != nil {
 		return time.Now()
 	}

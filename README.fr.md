@@ -151,6 +151,8 @@ return urex.ListenAndServe(ctx, "tcp4", addr, handler, cfg)
 
 Lancez le service avec `serveEcho(ctx, "127.0.0.1:8080")`. L’appel à `urex.ListenAndServe` pilote la boucle d’événements.
 
+Le serveur démarre le temporisateur `OpenTimeout` dès qu’il doit différer l’envoi de la réponse HTTP/2. Il conserve la décision prise par `Accept` et vérifie le délai initial avant chaque nouvelle tentative et avant d’appeler `OnOpen`.
+
 ## Accepter une requête Upgrade de HTTP/1.1
 
 Un navigateur peut demander l’ouverture d’un WebSocket avant d’avoir établi une connexion HTTP/2. L’[exemple de mise à niveau](upgrade/example_test.go) propose le même service d’écho sur un second port. Définissez `echo` dans la fonction appelante avec les mêmes options que précédemment et passez cette valeur en argument.
@@ -182,7 +184,9 @@ return urex.ListenAndServe(ctx, "tcp4", addr, handler, cfg)
 
 Lancez le second service avec `serveUpgrade(ctx, "127.0.0.1:8081", echo)`. Configurez le proxy pour qu’il conserve l’en-tête `Host: example.com` lors du transfert vers cette adresse de bouclage. Le gestionnaire vérifie le nom d’hôte, la cible de la requête et l’origine.
 
-Le serveur appelle `Accept` une seule fois par requête valide. Les champs de la requête sont en lecture seule et ne sont accessibles que pendant cet appel. Si le serveur ne peut pas écrire immédiatement, il conserve la réponse et réessaie de l’écrire sans répéter les vérifications.
+Le serveur appelle `Accept` au plus une fois par requête valide. Si le délai d’ouverture a déjà expiré, il omet cet appel. Les champs de la requête sont en lecture seule et ne sont accessibles que pendant cet appel.
+
+Si l’écriture risque de bloquer, le serveur conserve la réponse préparée. Avant chaque nouvelle tentative, il vérifie que le transport autorise toujours l’envoi et que le délai initial n’a pas expiré.
 
 ## Ouvrir un tunnel HTTP/2 vers un autre service
 

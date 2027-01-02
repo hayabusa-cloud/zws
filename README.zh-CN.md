@@ -151,6 +151,8 @@ return urex.ListenAndServe(ctx, "tcp4", addr, handler, cfg)
 
 调用 `serveEcho(ctx, "127.0.0.1:8080")` 启动监听器，由 `urex.ListenAndServe` 驱动事件循环。
 
+HTTP/2 响应首次发送受阻时，服务器启动 `OpenTimeout` 计时器。服务器会保留 `Accept` 的决定，并在每次重试前和调用 `OnOpen` 前检查最初设定的截止时间。
+
 ## 接受 HTTP/1.1 Upgrade 请求
 
 浏览器可能在建立 HTTP/2 连接之前就发起 WebSocket 握手。[Upgrade 示例](upgrade/example_test.go)在另一个端口提供相同的回显服务。请在调用方按上例定义 `echo`，再将它传给监听函数。
@@ -182,7 +184,9 @@ return urex.ListenAndServe(ctx, "tcp4", addr, handler, cfg)
 
 调用 `serveUpgrade(ctx, "127.0.0.1:8081", echo)` 启动第二个监听器。代理向这个回环地址转发请求时应保留 `Host: example.com`。处理函数会检查主机名、请求目标和 Origin。
 
-服务器对每个通过协议校验的请求只调用一次 `Accept`。请求字段是只读的，且仅在回调期间有效。如果暂时无法写入，服务器会保留响应，稍后只重试写入，无需重复检查请求。
+对于每个通过协议校验的请求，服务器最多调用一次 `Accept`。如果握手已超时，服务器会跳过这次调用。请求字段是只读的，且仅在回调期间有效。
+
+如果暂时无法写入，服务器会保留已生成的响应。每次重试前，服务器都会重新检查传输层是否允许发送，以及是否已到最初设定的截止时间。
 
 ## 向其他服务发起 HTTP/2 隧道请求
 
